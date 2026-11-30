@@ -19,7 +19,7 @@ struct Structure {
 };
 struct Controls {
     double throttle = 0.7, sparkBTDC = 28, afr = 13.5, burnDur = 65, wiebeM = 2.0, combEff = 0.9;
-    double holdRpm = 0, idleRpm = 1100; bool starter = false, autoRevving = false;
+    double holdRpm = 0, idleRpm = 1100; bool starter = false, autoRevving = false, ignitionOn = false;
     double packing = 150, friction = 0.03, hw = 80;
     double exhGain = 1, jetGain = 1, blockGain = 1, intakeGain = 1, tickGain = 1, popGain = 1, gain = 0.02;
 };
@@ -111,6 +111,14 @@ private:
     }
     void ecu(double dt) {   // idle governor + optional legacy auto-revving + dyno
         const double r = rpm(), err = ctl.idleRpm - r;
+        if (!ctl.ignitionOn) {
+            // Ignition-off means a true stopped engine: no idle catch-up throttle.
+            // The starter is controlled separately by the GUI.
+            thr = 0.0;
+            idleInt = 0.0;
+            idleRpmPrev = r; idleRate = 0.0; idleRateValid = true;
+            exFuel = 0.0;
+        } else
         if (ctl.starter && !ctl.autoRevving) {
             // Avoid commanding a large idle catch-up throttle while the starter is
             // accelerating the crank; this prevents the characteristic startup flare.
@@ -150,12 +158,13 @@ private:
         const double dt = 1.0 / fo, dth = omega * dt * 57.29577951;
         const double adv = ctl.sparkBTDC * (0.55 + 0.45 * std::clamp((pman - 30e3) / 50e3, 0.0, 1.0));
         const double sp = std::fmod(720.0 - adv + 1440.0, 720.0);
-        const bool overrun = thr < 0.05 && rpm() > 1800 && ctl.popGain > 0;
+        const bool overrun = ctl.ignitionOn && thr < 0.05 && rpm() > 1800 && ctl.popGain > 0;
         theta += dth; double ph0 = 0, Wg = 0, mInSum = 0, dpdt = 0; const double Vd = displacement();
         for (int i = 0; i < n; ++i) {
             Cylinder& c = cyl[i]; CS& s = st[i]; const CylinderParams& P = c.P;
             const double thi = theta - S.offsets[i], ph = std::fmod(thi + 1440.0, 720.0);
-            if (!s.burning && std::floor((thi - sp) / 720.0) > std::floor((thi - dth - sp) / 720.0)) {
+            if (!ctl.ignitionOn) s.burning = false;
+            if (ctl.ignitionOn && !s.burning && std::floor((thi - sp) / 720.0) > std::floor((thi - dth - sp) / 720.0)) {
                 s.mfTot = std::min(c.mf, c.airMass() / kAFRst);
                 s.mis = overrun && urand() < 0.2 * ctl.popGain;
                 if (s.mis) ++pops;

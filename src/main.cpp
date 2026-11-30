@@ -140,9 +140,11 @@ static std::string presetPath(const char* name) {
 }
 
 int main() {
-    Structure S; bool dirty = false, autoStart = false, pendingLoad = false; int preset = 1; char presetName[96] = "sherpa_452";
-    auto rebuild = [&]() { auto n = std::make_unique<Engine>(FS, S); { std::lock_guard<std::mutex> lk(mtx); if (eng) n->ctl = eng->ctl; n->ctl.starter = false; eng.swap(n); } autoStart = false; };
-    rebuild(); eng->ctl.starter = false; eng->ctl.throttle = 0.0;
+    Structure S; bool dirty = false, autoStart = false, ignitionOn = false, pendingLoad = false;
+    bool manualStarterWasHeld = false;
+    int preset = 1; char presetName[96] = "sherpa_452";
+    auto rebuild = [&]() { ignitionOn = false; autoStart = false; auto n = std::make_unique<Engine>(FS, S); { std::lock_guard<std::mutex> lk(mtx); if (eng) n->ctl = eng->ctl; n->ctl.starter = false; n->ctl.ignitionOn = false; n->ctl.throttle = 0.0; eng.swap(n); } };
+    rebuild(); eng->ctl.starter = false; eng->ctl.ignitionOn = false; eng->ctl.throttle = 0.0;
     ma_device dev; ma_device_config dc = ma_device_config_init(ma_device_type_playback);
     dc.playback.format = ma_format_f32; dc.playback.channels = 1; dc.sampleRate = FS; dc.dataCallback = audioCb; dc.periodSizeInFrames = 480;
     if (ma_device_init(nullptr, &dc, &dev) != MA_SUCCESS || ma_device_start(&dev) != MA_SUCCESS) { std::fprintf(stderr, "audio init failed\n"); return 1; }
@@ -219,10 +221,43 @@ int main() {
         if (ImGui::CollapsingHeader("Driver", ImGuiTreeNodeFlags_DefaultOpen)) {
             SD("Throttle", &c.throttle, 0, 1); SD("Hold RPM (dyno, 0=free)", &c.holdRpm, 0, 14000, "%.0f"); SD("Idle RPM", &c.idleRpm, 500, 3000, "%.0f");
             ImGui::Checkbox("Auto revving (legacy hunting idle)", &c.autoRevving);
-            ImGui::Button("Starter (hold)"); const bool held = ImGui::IsItemActive(); ImGui::SameLine(); if (ImGui::Button("Start engine")) autoStart = true;
+            // The hold-to-start control behaves like a real starter: pressing it
+            // enables ignition and cranks; releasing it stops cranking. If the
+            // engine has not caught yet, ignition is switched back off on release.
+            ImGui::Button("Starter (hold)");
+            const bool held = ImGui::IsItemActive();
+            const bool engineRunning = e.rpm() > 700.0;
+
+            if (held) {
+                ignitionOn = true;
+                autoStart = false; // manual starter takes priority over auto-start
+            } else if (manualStarterWasHeld && !engineRunning && !autoStart) {
+                ignitionOn = false;
+            }
+            manualStarterWasHeld = held;
+            ImGui::SameLine();
+
+            // The main button reflects whether the crankshaft has actually
+            // reached running speed, not merely whether ignition is enabled.
+            if (engineRunning) {
+                if (ImGui::Button("STOP ENGINE")) {
+                    ignitionOn = false;
+                    autoStart = false;
+                    c.starter = false;
+                    c.throttle = 0.0;
+                }
+            } else {
+                if (ImGui::Button("START ENGINE")) {
+                    ignitionOn = true;
+                    autoStart = true;
+                }
+            }
             ImGui::SameLine(); if (ImGui::Button("Rebuild / reset")) dirty = true;
-            if (autoStart && e.rpm() > 700) autoStart = false; c.starter = held || autoStart;
-            ImGui::TextDisabled("Engine: %s", e.rpm() > 700 ? "RUNNING" : (c.starter ? "STARTING" : "OFF"));
+
+            if (autoStart && engineRunning) autoStart = false;
+            c.ignitionOn = ignitionOn;
+            c.starter = ignitionOn && !engineRunning && (held || autoStart);
+            ImGui::TextDisabled("Engine: %s", engineRunning ? "RUNNING" : (c.starter ? "STARTING" : "OFF"));
             double lg = std::log10(c.gain); SD("Volume (log10)", &lg, -3.5, -0.5, "%.2f"); c.gain = std::pow(10.0, lg);
             const double oldMicDistance = S.micDistance;
             SD("Mic distance [m]", &S.micDistance, 0.1, 10, "%.2f");
@@ -330,9 +365,9 @@ int main() {
             if (loadPresetFile(path, loadedS, loadedC)) {
                 S = std::move(loadedS);
                 auto n = std::make_unique<Engine>(FS, S);
-                n->ctl = loadedC;
+                n->ctl = loadedC; n->ctl.ignitionOn = false; n->ctl.starter = false;
                 { std::lock_guard<std::mutex> lk(mtx); eng.swap(n); }
-                autoStart = false; loadedC.starter = false; dirty = false;
+                autoStart = false; ignitionOn = false; manualStarterWasHeld = false; loadedC.starter = false; loadedC.ignitionOn = false; dirty = false;
             } else std::fprintf(stderr, "Could not load preset: %s\\n", path.c_str());
         } else if (dirty) { dirty = false; rebuild(); }
     }
