@@ -9,13 +9,71 @@ struct CylinderParams {
     double intOpen = 345, intDur = 250, intLift = 0.0090, intDia = 0.030;
     double exOpen = 130, exDur = 250, exLift = 0.0085, exDia = 0.026;
     double cd = 0.7, hScale = 2.0, Twall = 450.0;
+    // false: ideal kinematic cam following; true: spring-return valve dynamics.
+    bool springValveMode = false;
+    double valveMass = 0.045, valveSpringRate = 22000.0, valvePreload = 90.0;
+    double valveDamping = 35.0, valveSeatRestitution = 0.12;
 };
 
+inline double camLift(double ph, double open, double dur, double lmax) {
+    const double phase = std::fmod(ph - open + 1440.0, 720.0);
+    if (phase >= dur) return 0.0;
+    const double sn = std::sin(kPi * phase / dur);
+    return lmax * sn * sn;
+}
+
+// Original ideal cam-following model, retained for kinematic setups.
+inline double valveAreaFromLift(double lift, double dv, double cd, int n = 1) {
+    const double l = std::max(0.0, lift);
+    return n * cd * std::min(kPi * dv * l, 0.25 * kPi * dv * dv);
+}
 inline double valveArea(double ph, double open, double dur, double lmax, double dv, double cd, int n = 1) {
-    const double s = std::fmod(ph - open + 1440.0, 720.0);
-    if (s >= dur) return 0.0;
-    const double l = lmax * std::pow(std::sin(kPi * s / dur), 2.0);
-    return n * cd * std::min(kPi * dv * l, 0.25 * kPi * dv * dv);  // curtain vs throat limit
+    return valveAreaFromLift(camLift(ph, open, dur, lmax), dv, cd, n);
+}
+
+struct ValveState {
+    double lift = 0.0, velocity = 0.0, previousCamLift = 0.0, previousCamVelocity = 0.0;
+    bool initialized = false;
+};
+
+// The cam is a unilateral constraint: it can push the valve open, but cannot
+// pull it closed. The valve spring closes it; the seat permits damped rebound.
+inline double advanceSpringValve(ValveState& v, double cam, double dt,
+                                 double mass, double springRate, double preload,
+                                 double damping, double restitution) {
+    if (!v.initialized) {
+        v.lift = cam; v.previousCamLift = cam; v.velocity = 0.0;
+        v.initialized = true;
+        return v.lift;
+    }
+    const double step = std::max(dt, 1e-12);
+    const double camVelocity = (cam - v.previousCamLift) / step;
+    const double camAcceleration = (camVelocity - v.previousCamVelocity) / step;
+    v.previousCamLift = cam;
+    v.previousCamVelocity = camVelocity;
+    const double m = std::max(mass, 1e-4);
+    const double k = std::max(springRate, 1.0);
+    const double c = std::max(damping, 0.0);
+    // Required follower force. If it becomes negative, a cam cannot pull the
+    // valve and the follower separates; the spring then governs its motion.
+    const double requiredCamForce = m * camAcceleration + preload + k * cam + c * camVelocity;
+    if (requiredCamForce >= 0.0 && cam > 0.0) {
+        v.lift = cam; v.velocity = camVelocity;
+        return v.lift;
+    }
+    const double acceleration = -(preload + k * v.lift + c * v.velocity) / m;
+    v.velocity += acceleration * step;
+    double next = v.lift + v.velocity * step;
+
+    if (next < cam && cam > 0.0) { next = cam; v.velocity = camVelocity; }
+    if (next < 0.0) {
+        next = 0.0;
+        if (v.velocity < 0.0)
+            v.velocity = -std::clamp(restitution, 0.0, 0.8) * v.velocity;
+    }
+    if (next <= 1e-10 && v.velocity < 0.0) v.velocity = 0.0;
+    v.lift = next;
+    return v.lift;
 }
 
 class Cylinder {

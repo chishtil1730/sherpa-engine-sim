@@ -10,7 +10,7 @@ namespace phys {
 struct Structure {
     std::vector<double> offsets{0, 270};          // firing offsets [deg of 720]
     CylinderParams cyl{0.080, 0.0686, 0.1155, 11.5};
-    double thrDia = 0.045, plenumL = 3.0, inertia = 0.08;
+    double thrDia = 0.045, plenumL = 3.0, inertia = 0.08, micDistance = 1.0;
     double priDia = 0.040, priL = 0.45, colDia = 0, colL = 0.2, coneL = 0.1, chamDia = 0, chamL = 0.3, tailDia = 0, tailL = 0.4;   // 0 = auto
     int os = 2; double cell = 0.02;
     double D_col() const { return colDia > 0 ? colDia : priDia * std::sqrt((double)offsets.size()) * 0.8; }
@@ -19,7 +19,7 @@ struct Structure {
 };
 struct Controls {
     double throttle = 0.7, sparkBTDC = 28, afr = 13.5, burnDur = 65, wiebeM = 2.0, combEff = 0.9;
-    double holdRpm = 0, idleRpm = 1100; bool starter = false;
+    double holdRpm = 0, idleRpm = 1100; bool starter = false, autoRevving = false;
     double packing = 150, friction = 0.03, hw = 80;
     double exhGain = 1, jetGain = 1, blockGain = 1, intakeGain = 1, tickGain = 1, popGain = 1, gain = 0.02;
 };
@@ -32,13 +32,13 @@ class Engine {
 public:
     Controls ctl; CylinderParams cp;   // cp declared before fs/fo (init order)
     double pPeakCyl = 0, mEndOut = 0; long pops = 0;
-    Engine(double fs_, const Structure& s) : S(s), cp(s.cyl), fs(fs_), fo(fs_ * s.os),
+    Engine(double fs_, const Structure& s) : cp(s.cyl), S(s), fs(fs_), fo(fs_ * s.os),
         ex((int)s.offsets.size(), {{0, s.priDia}, {s.priL, s.priDia}}, colProf(s), s.cell, s.D_tail()), delayBuf(8192, 0.0) {
         n = (int)S.offsets.size();
         for (int i = 0; i < n; ++i) cyl.emplace_back(cp);
         st.assign(n, CS()); mdot.assign(n, 0.0); Tc.assign(n, 500.0);
         tV.assign(kF, 0); tP.assign(kF, 1); tTh.assign(kF, 0); tMic.assign(kA, 0);
-        theta = 360.0; omega = 20.0; J = S.inertia; Vp = S.plenumL * 1e-3; micR = 1.0; delay = micR / 343.0 * fs;
+        theta = 360.0; omega = 20.0; J = S.inertia; Vp = S.plenumL * 1e-3; micR = std::clamp(S.micDistance, 0.1, 20.0); delay = micR / 343.0 * fs;
         taps = 48 * S.os + 1; h.resize(taps); hist.assign(taps, 0.0); double sum = 0; const double fc = 0.45 / S.os;
         for (int t = 0; t < taps; ++t) { const double x = t - 0.5 * (taps - 1), a = 2 * kPi * t / (taps - 1);
             h[t] = (x == 0 ? 2 * fc : std::sin(2 * kPi * fc * x) / (kPi * x)) * (0.42 - 0.5 * std::cos(a) + 0.08 * std::cos(2 * a)); sum += h[t]; }
@@ -74,7 +74,7 @@ public:
         for (auto& c : cyl) c.P = cp;
         ex.setLoss(ctl.hw, 400.0, ctl.friction, ctl.packing);
         for (int i = 0; i < nOut; ++i) {
-            ecu();
+            ecu(1.0 / fs);
             for (int k = 0; k < S.os; ++k) { hist[hw] = fine(); hw = (hw + 1) % taps; }
             double y = 0; for (int t = 0; t < taps; ++t) y += h[t] * hist[(hw - 1 - t + 2 * taps) % taps];
             { const unsigned a = tWa.load(std::memory_order_relaxed); tMic[a & (kA - 1)] = (float)y; tWa.store(a + 1, std::memory_order_release); }
@@ -87,11 +87,16 @@ public:
         }
     }
 private:
-    struct CS { bool burning = false, mis = false, exO = false, inO = false; double ang = 0, mfTot = 0, xPrev = 0, mul = 1; };
+    struct CS {
+        bool burning = false, mis = false, exO = false, inO = false;
+        double ang = 0, mfTot = 0, xPrev = 0, mul = 1;
+        ValveState intakeValve, exhaustValve;
+    };
     Structure S; double fs, fo; std::vector<Cylinder> cyl; Exhaust ex; std::vector<CS> st; std::vector<double> mdot, Tc;
     int n = 0, taps = 0; size_t hw = 0, wr = 0;
     double theta = 360, omega = 0, J = 0.08, Vp = 3e-3, pman = kPamb, thr = 0, idleInt = 0, brake = 0, brakeI = 0, exT = 500, exFuel = 0;
     double pkRun = 0, prevPh0 = 0, micR = 1, delay = 0, mPrev = 0, mThrPrev = 0, radLp = 0, radL2 = 0, radL3 = 0, aR = 1, aJ = 0, jetLp = 0, uS = 0, tickImp = 0;
+    double idleRpmPrev = 0, idleRate = 0; bool idleRateValid = false;
     std::vector<double> h, hist, delayBuf; Reso rb[2], rt; uint32_t rng = 2463534242u;
     double urand() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng * (1.0 / 4294967296.0); }
     double nrand() { return (urand() + urand() + urand() + urand() - 2.0) * 1.732; }
@@ -100,14 +105,45 @@ private:
         return {{0, s.D_col()}, {x1, s.D_col()}, {x2, s.D_cham()}, {x3, s.D_cham()}, {x4, s.D_tail()}, {x5, s.D_tail()}};
     }
     double wiebe(double rel, double dur) const {
-        if (rel <= 0) return 0; if (rel >= dur) return 1;
+        if (rel <= 0) return 0;
+        if (rel >= dur) return 1;
         return 1.0 - std::exp(-6.908 * std::pow(rel / dur, ctl.wiebeM + 1.0));
     }
-    void ecu() {   // idle governor + dyno (hold-rpm brake) + starter
+    void ecu(double dt) {   // idle governor + optional legacy auto-revving + dyno
         const double r = rpm(), err = ctl.idleRpm - r;
-        idleInt = std::clamp(idleInt + err * 4e-8, 0.0, 0.25);
-        thr = std::max(ctl.throttle, std::clamp(idleInt + (r < ctl.idleRpm ? 1e-4 * err : 0.0), 0.0, 1.0));
-        if (ctl.holdRpm > 0) { const double e = r - ctl.holdRpm; brakeI = std::clamp(brakeI + e * 1.0 / fs, 0.0, 600.0); brake = std::clamp(0.1 * e + brakeI, 0.0, 600.0); }
+        if (ctl.starter && !ctl.autoRevving) {
+            // Avoid commanding a large idle catch-up throttle while the starter is
+            // accelerating the crank; this prevents the characteristic startup flare.
+            thr = std::max(ctl.throttle, 0.025);
+            idleRpmPrev = r; idleRate = 0.0; idleRateValid = true;
+        } else if (ctl.autoRevving) {
+            // Preserve the original deliberately lively/hunting idle behaviour as an option.
+            idleRpmPrev = r; idleRate = 0.0; idleRateValid = true;
+            idleInt = std::clamp(idleInt + err * 4e-8, 0.0, 0.25);
+            thr = std::max(ctl.throttle,
+                           std::clamp(idleInt + (r < ctl.idleRpm ? 1e-4 * err : 0.0), 0.0, 1.0));
+        } else {
+            // Time-based PI idle governor. The integrator is in throttle units and
+            // anti-windup prevents it accumulating while the output is saturated.
+            constexpr double kpIdle = 5.0e-5;
+            constexpr double kiIdle = 4.0e-5;
+            constexpr double kdIdle = 5.0e-5;
+            const double rawRate = idleRateValid ? (r - idleRpmPrev) / std::max(dt, 1e-9) : 0.0;
+            const double alpha = dt / (0.003 + dt);
+            idleRate += alpha * (rawRate - idleRate);
+            idleRpmPrev = r; idleRateValid = true;
+            const double idleRequest = std::clamp(idleInt + kpIdle * err - kdIdle * idleRate, 0.0, 0.15);
+            const bool canIntegrate = (idleRequest > 0.0 && idleRequest < 0.15) ||
+                                      (idleRequest <= 0.0 && err > 0.0) ||
+                                      (idleRequest >= 0.15 && err < 0.0);
+            if (canIntegrate && ctl.throttle < idleRequest + 1e-6)
+                idleInt = std::clamp(idleInt + kiIdle * err * dt, 0.0, 0.15);
+            const double corrected = std::clamp(idleInt + kpIdle * err - kdIdle * idleRate, 0.0, 0.15);
+            const double targetThrottle = std::max(ctl.throttle, corrected);
+            const double slew = (targetThrottle > thr ? 5.0 : 3.0) * dt;
+            thr += std::clamp(targetThrottle - thr, -slew, slew);
+        }
+        if (ctl.holdRpm > 0) { const double e = r - ctl.holdRpm; brakeI = std::clamp(brakeI + e * dt, 0.0, 600.0); brake = std::clamp(0.1 * e + brakeI, 0.0, 600.0); }
         else brake = brakeI = 0;
     }
     double fine() {
@@ -127,10 +163,23 @@ private:
                 s.mul = std::clamp(1.0 + (0.04 + 0.5 * c.yb()) * nrand(), 0.6, 1.8);   // burn-rate variation grows with residual gas
             }
             const double Vold = c.V, Vnew = c.volume(std::fmod(ph, 360.0));
-            const double Ain = valveArea(ph, P.intOpen, P.intDur, P.intLift, P.intDia, P.cd, P.nInt);
-            const double Aex = valveArea(ph, P.exOpen, P.exDur, P.exLift, P.exDia, P.cd, P.nEx);
+            double Ain, Aex;
+            if (P.springValveMode) {
+                const double camIn = camLift(ph, P.intOpen, P.intDur, P.intLift);
+                const double camEx = camLift(ph, P.exOpen, P.exDur, P.exLift);
+                const double liftIn = advanceSpringValve(s.intakeValve, camIn, dt, P.valveMass,
+                    P.valveSpringRate, P.valvePreload, P.valveDamping, P.valveSeatRestitution);
+                const double liftEx = advanceSpringValve(s.exhaustValve, camEx, dt, P.valveMass,
+                    P.valveSpringRate, P.valvePreload, P.valveDamping, P.valveSeatRestitution);
+                Ain = valveAreaFromLift(liftIn, P.intDia, P.cd, P.nInt);
+                Aex = valveAreaFromLift(liftEx, P.exDia, P.cd, P.nEx);
+            } else {
+                Ain = valveArea(ph, P.intOpen, P.intDur, P.intLift, P.intDia, P.cd, P.nInt);
+                Aex = valveArea(ph, P.exOpen, P.exDur, P.exLift, P.exDia, P.cd, P.nEx);
+            }
             const bool ein = Ain > 0, eex = Aex > 0;
-            if (s.inO && !ein) tickImp += 0.4 * omega / 600.0; if (s.exO && !eex) tickImp += 0.4 * omega / 600.0;   // seating impacts
+            if (s.inO && !ein) tickImp += 0.4 * omega / 600.0;
+            if (s.exO && !eex) tickImp += 0.4 * omega / 600.0;   // seating impacts
             if (!s.exO && eex && s.mis) exFuel += c.mf;
             s.inO = ein; s.exO = eex;
             Pipe& pp = ex.pri[i];
@@ -156,7 +205,7 @@ private:
         pman = std::clamp(pman + kRair * kTamb / Vp * (mThr - mInSum) * dt, 5e3, 3e5);
         // crank dynamics
         const double rp = rpm(), fmep = 0.5e5 + 0.9e5 * rp / 6000.0, Tf = omega > 0 ? fmep * Vd / (4 * kPi) : 0;
-        const double Ts = ctl.starter ? 40.0 : 0.0, Tg = omega > 2 ? Wg / (omega * dt) : 0.0;
+        const double Ts = ctl.starter ? (ctl.autoRevving ? 40.0 : 8.0) : 0.0, Tg = omega > 2 ? Wg / (omega * dt) : 0.0;
         omega = std::max(0.0, omega + dt * (Tg - Tf - brake + Ts) / J);
         exT += 2e-4 * (ex.pri[0].T0() - exT);
         // exhaust (sub-stepped to the CFL limit)
