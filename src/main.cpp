@@ -75,7 +75,8 @@ static void plot(const char* title, const float* x, const float* y, int n, ImVec
 }
 
 static bool savePresetFile(const std::string& path, const phys::Structure& S, const phys::Controls& C) {
-    std::ofstream f(path);
+    const std::string tmp = path + ".tmp";   // write to temp, then rename: a failed save never corrupts an existing preset
+    std::ofstream f(tmp);
     if (!f) return false;
     f << std::setprecision(17);
     auto put = [&](const auto& v) { f << v << '\n'; };
@@ -93,7 +94,12 @@ static bool savePresetFile(const std::string& path, const phys::Structure& S, co
     put(C.holdRpm); put(C.idleRpm); put(C.packing); put(C.friction); put(C.hw);
     put(C.exhGain); put(C.jetGain); put(C.blockGain); put(C.intakeGain); put(C.tickGain); put(C.popGain); put(C.gain);
     put((int)C.autoRevving);
-    return f.good();
+    f.close();
+    std::error_code ec;
+    if (f.fail()) { std::filesystem::remove(tmp, ec); return false; }
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) { std::filesystem::remove(tmp, ec); return false; }
+    return true;
 }
 
 static bool loadPresetFile(const std::string& path, phys::Structure& S, phys::Controls& C) {
@@ -129,20 +135,42 @@ static bool loadPresetFile(const std::string& path, phys::Structure& S, phys::Co
     return true;
 }
 
-static std::string presetPath(const char* name) {
+static std::string sanitizePresetName(const char* name) {
     std::string safe;
     for (const unsigned char ch : std::string(name)) {
         if (std::isalnum(ch) || ch == '_' || ch == '-') safe.push_back((char)ch);
     }
     if (safe.empty()) safe = "engine";
-    std::filesystem::create_directories("presets");
-    return (std::filesystem::path("presets") / (safe + ".phys")).string();
+    return safe;
+}
+static std::string presetPath(const char* name) {
+    std::error_code ec; std::filesystem::create_directories("presets", ec);
+    return (std::filesystem::path("presets") / (sanitizePresetName(name) + ".phys")).string();
+}
+// Sorted list of preset names (without extension) found in presets/.
+static std::vector<std::string> listPresets() {
+    std::vector<std::string> out; std::error_code ec;
+    for (std::filesystem::directory_iterator it("presets", ec), end; !ec && it != end; it.increment(ec))
+        if (it->is_regular_file(ec) && it->path().extension() == ".phys") out.push_back(it->path().stem().string());
+    std::sort(out.begin(), out.end());
+    return out;
 }
 
 int main() {
     Structure S; bool dirty = false, autoStart = false, ignitionOn = false, pendingLoad = false;
+    bool pendingSave = false, pendingDelete = false;
     bool manualStarterWasHeld = false;
     int preset = 1; char presetName[96] = "sherpa_452";
+    std::vector<std::string> presetList; int selPreset = -1; double lastScan = -100;
+    std::string presetMsg; bool presetMsgOk = true; double presetMsgT = -100;
+    auto setMsg = [&](bool ok, const std::string& m) { presetMsg = m; presetMsgOk = ok; presetMsgT = ImGui::GetTime(); };
+    auto refreshPresets = [&]() {
+        presetList = listPresets();
+        const std::string cur = sanitizePresetName(presetName);
+        const auto it = std::find(presetList.begin(), presetList.end(), cur);
+        selPreset = it == presetList.end() ? -1 : (int)(it - presetList.begin());
+    };
+    refreshPresets();
     auto rebuild = [&]() { ignitionOn = false; autoStart = false; auto n = std::make_unique<Engine>(FS, S); { std::lock_guard<std::mutex> lk(mtx); if (eng) n->ctl = eng->ctl; n->ctl.starter = false; n->ctl.ignitionOn = false; n->ctl.throttle = 0.0; eng.swap(n); } };
     rebuild(); eng->ctl.starter = false; eng->ctl.ignitionOn = false; eng->ctl.throttle = 0.0;
     ma_device dev; ma_device_config dc = ma_device_config_init(ma_device_type_playback);
@@ -310,14 +338,52 @@ int main() {
         }
         if (ImGui::CollapsingHeader("Quality (rebuilds)")) { int os = S.os; SI("Oversampling", &os, 1, 4, true); S.os = os; SD("Grid cell [mm]", &S.cell, 0.008, 0.04, "%.0f", true, 1e3); }
         if (ImGui::CollapsingHeader("Custom presets", ImGuiTreeNodeFlags_DefaultOpen)) {
+            if (ImGui::GetTime() - lastScan > 2.0) { lastScan = ImGui::GetTime(); refreshPresets(); }   // pick up files added/removed externally
             ImGui::InputText("Preset name", presetName, sizeof(presetName));
-            if (ImGui::Button("Save current settings")) {
-                const std::string path = presetPath(presetName);
-                if (!savePresetFile(path, S, c)) std::fprintf(stderr, "Could not save preset: %s\\n", path.c_str());
+            const std::string cur = sanitizePresetName(presetName);
+            const bool exists = std::find(presetList.begin(), presetList.end(), cur) != presetList.end();
+            ImGui::BeginChild("presetList", {0, 110}, ImGuiChildFlags_Borders);
+            if (presetList.empty()) ImGui::TextDisabled("No saved presets yet");
+            for (int i = 0; i < (int)presetList.size(); ++i) {
+                if (ImGui::Selectable(presetList[i].c_str(), selPreset == i, ImGuiSelectableFlags_AllowDoubleClick)) {
+                    selPreset = i; std::snprintf(presetName, sizeof presetName, "%s", presetList[i].c_str());
+                    if (ImGui::IsMouseDoubleClicked(0)) pendingLoad = true;
+                }
             }
+            ImGui::EndChild();
+            if (ImGui::Button("Save current settings")) { if (exists) ImGui::OpenPopup("Overwrite preset?"); else pendingSave = true; }
             ImGui::SameLine();
+            ImGui::BeginDisabled(!exists);
             if (ImGui::Button("Load preset")) pendingLoad = true;
-            ImGui::TextDisabled("Saved as presets/<name>.phys");
+            ImGui::SameLine();
+            if (ImGui::Button("Delete")) ImGui::OpenPopup("Delete preset?");
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if (ImGui::Button("Refresh")) refreshPresets();
+            if (ImGui::BeginPopupModal("Overwrite preset?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+                ImGui::Text("'%s' already exists. Overwrite it?", cur.c_str());
+                if (ImGui::Button("Overwrite")) { pendingSave = true; ImGui::CloseCurrentPopup(); }
+                ImGui::SameLine(); if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+                ImGui::EndPopup();
+            }
+            if (ImGui::BeginPopupModal("Delete preset?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+                ImGui::Text("Permanently delete '%s'?", cur.c_str());
+                if (ImGui::Button("Delete")) { pendingDelete = true; ImGui::CloseCurrentPopup(); }
+                ImGui::SameLine(); if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+                ImGui::EndPopup();
+            }
+            if (pendingSave) {
+                pendingSave = false;
+                if (savePresetFile(presetPath(presetName), S, c)) { setMsg(true, "Saved " + cur); refreshPresets(); }
+                else setMsg(false, "Could not save " + cur);
+            }
+            if (pendingDelete) {
+                pendingDelete = false; std::error_code ec;
+                if (std::filesystem::remove(presetPath(presetName), ec) && !ec) { setMsg(true, "Deleted " + cur); refreshPresets(); }
+                else setMsg(false, "Could not delete " + cur);
+            }
+            if (ImGui::GetTime() - presetMsgT < 6.0) ImGui::TextColored(presetMsgOk ? ImVec4(0.4f, 1, 0.4f, 1) : ImVec4(1, 0.3f, 0.3f, 1), "%s", presetMsg.c_str());
+            else ImGui::TextDisabled("presets/<name>.phys | double-click a preset to load");
         }
         ImGui::EndChild(); ImGui::SameLine();
         // live parameter copy (valves/heat) into the running engine
@@ -368,7 +434,8 @@ int main() {
                 n->ctl = loadedC; n->ctl.ignitionOn = false; n->ctl.starter = false;
                 { std::lock_guard<std::mutex> lk(mtx); eng.swap(n); }
                 autoStart = false; ignitionOn = false; manualStarterWasHeld = false; loadedC.starter = false; loadedC.ignitionOn = false; dirty = false;
-            } else std::fprintf(stderr, "Could not load preset: %s\\n", path.c_str());
+                preset = 6; setMsg(true, "Loaded " + sanitizePresetName(presetName)); refreshPresets();
+            } else setMsg(false, "Could not load " + sanitizePresetName(presetName) + " (missing or invalid file)");
         } else if (dirty) { dirty = false; rebuild(); }
     }
     running = false; th.join(); ma_device_uninit(&dev);
