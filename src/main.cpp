@@ -6,10 +6,16 @@
 #include <cmath>
 #include <complex>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
+#include <fstream>
+#include <iomanip>
+#include <filesystem>
+#include <cctype>
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
@@ -68,10 +74,77 @@ static void plot(const char* title, const float* x, const float* y, int n, ImVec
     ImGui::Dummy(sz);
 }
 
+static bool savePresetFile(const std::string& path, const phys::Structure& S, const phys::Controls& C) {
+    std::ofstream f(path);
+    if (!f) return false;
+    f << std::setprecision(17);
+    auto put = [&](const auto& v) { f << v << '\n'; };
+    put(1); put(S.offsets.size()); for (double v : S.offsets) put(v);
+    const auto& p = S.cyl;
+    put(p.bore); put(p.stroke); put(p.rod); put(p.cr); put(p.nInt); put(p.nEx);
+    put(p.intOpen); put(p.intDur); put(p.intLift); put(p.intDia);
+    put(p.exOpen); put(p.exDur); put(p.exLift); put(p.exDia);
+    put(p.cd); put(p.hScale); put(p.Twall); put((int)p.springValveMode);
+    put(p.valveMass); put(p.valveSpringRate); put(p.valvePreload); put(p.valveDamping); put(p.valveSeatRestitution);
+    put(S.thrDia); put(S.plenumL); put(S.inertia); put(S.micDistance); put(S.priDia); put(S.priL);
+    put(S.colDia); put(S.colL); put(S.coneL); put(S.chamDia); put(S.chamL); put(S.tailDia); put(S.tailL);
+    put(S.os); put(S.cell);
+    put(C.throttle); put(C.sparkBTDC); put(C.afr); put(C.burnDur); put(C.wiebeM); put(C.combEff);
+    put(C.holdRpm); put(C.idleRpm); put(C.packing); put(C.friction); put(C.hw);
+    put(C.exhGain); put(C.jetGain); put(C.blockGain); put(C.intakeGain); put(C.tickGain); put(C.popGain); put(C.gain);
+    put((int)C.autoRevving);
+    return f.good();
+}
+
+static bool loadPresetFile(const std::string& path, phys::Structure& S, phys::Controls& C) {
+    std::ifstream f(path);
+    if (!f) return false;
+    auto get = [&](auto& v) { return static_cast<bool>(f >> v); };
+    int version = 0; size_t count = 0;
+    if (!get(version) || version != 1 || !get(count) || count < 1 || count > 8) return false;
+    phys::Structure ns; phys::Controls nc;
+    ns.offsets.resize(count); for (double& v : ns.offsets) if (!get(v)) return false;
+    auto& p = ns.cyl; int spring = 0, autoRev = 0;
+    if (!get(p.bore) || !get(p.stroke) || !get(p.rod) || !get(p.cr) ||
+        !get(p.nInt) || !get(p.nEx) || !get(p.intOpen) || !get(p.intDur) ||
+        !get(p.intLift) || !get(p.intDia) || !get(p.exOpen) || !get(p.exDur) ||
+        !get(p.exLift) || !get(p.exDia) || !get(p.cd) || !get(p.hScale) ||
+        !get(p.Twall) || !get(spring) || !get(p.valveMass) || !get(p.valveSpringRate) ||
+        !get(p.valvePreload) || !get(p.valveDamping) || !get(p.valveSeatRestitution)) return false;
+    p.springValveMode = spring != 0;
+    if (!get(ns.thrDia) || !get(ns.plenumL) || !get(ns.inertia) || !get(ns.micDistance) || !get(ns.priDia) ||
+        !get(ns.priL) || !get(ns.colDia) || !get(ns.colL) || !get(ns.coneL) ||
+        !get(ns.chamDia) || !get(ns.chamL) || !get(ns.tailDia) || !get(ns.tailL) ||
+        !get(ns.os) || !get(ns.cell)) return false;
+    if (!get(nc.throttle) || !get(nc.sparkBTDC) || !get(nc.afr) || !get(nc.burnDur) ||
+        !get(nc.wiebeM) || !get(nc.combEff) || !get(nc.holdRpm) || !get(nc.idleRpm) ||
+        !get(nc.packing) || !get(nc.friction) || !get(nc.hw) || !get(nc.exhGain) ||
+        !get(nc.jetGain) || !get(nc.blockGain) || !get(nc.intakeGain) ||
+        !get(nc.tickGain) || !get(nc.popGain) || !get(nc.gain) || !get(autoRev)) return false;
+    nc.autoRevving = autoRev != 0; nc.starter = false;
+    if (ns.os < 1 || ns.os > 4 || ns.cell < 0.005 || ns.cell > 0.1 ||
+        p.bore <= 0 || p.stroke <= 0 || p.rod <= 0 || p.cr <= 1 ||
+        p.valveMass <= 0 || p.valveSpringRate <= 0 || ns.micDistance < 0.1 || ns.micDistance > 20.0) return false;
+    S = std::move(ns); C = nc;
+    return true;
+}
+
+static std::string presetPath(const char* name) {
+    std::string safe;
+    for (const unsigned char ch : std::string(name)) {
+        if (std::isalnum(ch) || ch == '_' || ch == '-') safe.push_back((char)ch);
+    }
+    if (safe.empty()) safe = "engine";
+    std::filesystem::create_directories("presets");
+    return (std::filesystem::path("presets") / (safe + ".phys")).string();
+}
+
 int main() {
-    Structure S; bool dirty = false, autoStart = true; int preset = 1;
-    auto rebuild = [&]() { auto n = std::make_unique<Engine>(FS, S); { std::lock_guard<std::mutex> lk(mtx); if (eng) n->ctl = eng->ctl; eng.swap(n); } autoStart = true; };
-    rebuild(); eng->ctl.starter = true; eng->ctl.throttle = 0.0;
+    Structure S; bool dirty = false, autoStart = false, ignitionOn = false, pendingLoad = false;
+    bool manualStarterWasHeld = false;
+    int preset = 1; char presetName[96] = "sherpa_452";
+    auto rebuild = [&]() { ignitionOn = false; autoStart = false; auto n = std::make_unique<Engine>(FS, S); { std::lock_guard<std::mutex> lk(mtx); if (eng) n->ctl = eng->ctl; n->ctl.starter = false; n->ctl.ignitionOn = false; n->ctl.throttle = 0.0; eng.swap(n); } };
+    rebuild(); eng->ctl.starter = false; eng->ctl.ignitionOn = false; eng->ctl.throttle = 0.0;
     ma_device dev; ma_device_config dc = ma_device_config_init(ma_device_type_playback);
     dc.playback.format = ma_format_f32; dc.playback.channels = 1; dc.sampleRate = FS; dc.dataCallback = audioCb; dc.periodSizeInFrames = 480;
     if (ma_device_init(nullptr, &dc, &dev) != MA_SUCCESS || ma_device_start(&dev) != MA_SUCCESS) { std::fprintf(stderr, "audio init failed\n"); return 1; }
@@ -82,11 +155,62 @@ int main() {
     glfwMakeContextCurrent(win); glfwSwapInterval(1);
     IMGUI_CHECKVERSION(); ImGui::CreateContext(); ImGui::StyleColorsDark(); ImGui_ImplGlfw_InitForOpenGL(win, true); ImGui_ImplOpenGL3_Init("#version 330");
 
-    // widget helpers: value shown as *v*scale; structural widgets request a rebuild when released
+    // Numeric controls: direct entry, fine +/- nudges, and the original slider.
+    // Values are entered in the same display units shown by the slider (e.g. mm).
     auto SD = [&](const char* l, double* v, double lo, double hi, const char* f = "%.3f", bool structural = false, double scale = 1.0) {
-        float x = (float)(*v * scale); if (ImGui::SliderFloat(l, &x, (float)(lo * scale), (float)(hi * scale), f)) *v = x / scale;
-        if (structural && ImGui::IsItemDeactivatedAfterEdit()) dirty = true; };
-    auto SI = [&](const char* l, int* v, int lo, int hi, bool structural = false) { ImGui::SliderInt(l, v, lo, hi); if (structural && ImGui::IsItemDeactivatedAfterEdit()) dirty = true; };
+        ImGui::PushID(l);
+        const double displayLo = lo * scale, displayHi = hi * scale;
+        int decimals = 3;
+        if (const char* dot = std::strchr(f, '.')) decimals = std::clamp(std::atoi(dot + 1), 0, 6);
+        const double step = std::pow(10.0, -decimals);
+        double shown = *v * scale;
+        bool changed = false;
+        ImGui::TextUnformatted(l);
+        ImGui::SetNextItemWidth(112.0f);
+        const bool inputChanged = ImGui::InputDouble("##value", &shown, step, step * 10.0, f);
+        const bool inputCommitted = ImGui::IsItemDeactivatedAfterEdit();
+        if (inputChanged) {
+            *v = std::clamp(shown, displayLo, displayHi) / scale;
+            changed = true;
+        }
+        ImGui::SameLine();
+        bool buttonChanged = false;
+        if (ImGui::SmallButton("-")) { *v = std::max(lo, *v - step / scale); changed = true; buttonChanged = true; }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("+")) { *v = std::min(hi, *v + step / scale); changed = true; buttonChanged = true; }
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(-1.0f);
+        float slider = (float)(*v * scale);
+        const bool sliderChanged = ImGui::SliderFloat("##slider", &slider, (float)displayLo, (float)displayHi, f);
+        const bool sliderCommitted = ImGui::IsItemDeactivatedAfterEdit();
+        if (sliderChanged) {
+            *v = (double)slider / scale;
+            changed = true;
+        }
+        if (structural && (buttonChanged || inputCommitted || sliderCommitted)) dirty = true;
+        ImGui::PopID();
+    };
+    auto SI = [&](const char* l, int* v, int lo, int hi, bool structural = false) {
+        ImGui::PushID(l);
+        bool changed = false;
+        ImGui::TextUnformatted(l);
+        ImGui::SetNextItemWidth(112.0f);
+        const bool inputChanged = ImGui::InputInt("##value", v, 1, 10);
+        const bool inputCommitted = ImGui::IsItemDeactivatedAfterEdit();
+        if (inputChanged) { *v = std::clamp(*v, lo, hi); changed = true; }
+        ImGui::SameLine();
+        bool buttonChanged = false;
+        if (ImGui::SmallButton("-")) { *v = std::max(lo, *v - 1); changed = true; buttonChanged = true; }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("+")) { *v = std::min(hi, *v + 1); changed = true; buttonChanged = true; }
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(-1.0f);
+        const bool sliderChanged = ImGui::SliderInt("##slider", v, lo, hi);
+        const bool sliderCommitted = ImGui::IsItemDeactivatedAfterEdit();
+        if (sliderChanged) changed = true;
+        if (structural && (buttonChanged || inputCommitted || sliderCommitted)) dirty = true;
+        ImGui::PopID();
+    };
     std::vector<float> px, pp, pd, bx(720), by(720), sx, sy, mx, my; std::vector<std::complex<double>> fa(4096);
     while (!glfwWindowShouldClose(win)) {
         glfwPollEvents(); ImGui_ImplOpenGL3_NewFrame(); ImGui_ImplGlfw_NewFrame(); ImGui::NewFrame();
@@ -96,11 +220,48 @@ int main() {
         ImGui::BeginChild("controls", {430, 0}, ImGuiChildFlags_Borders);
         if (ImGui::CollapsingHeader("Driver", ImGuiTreeNodeFlags_DefaultOpen)) {
             SD("Throttle", &c.throttle, 0, 1); SD("Hold RPM (dyno, 0=free)", &c.holdRpm, 0, 14000, "%.0f"); SD("Idle RPM", &c.idleRpm, 500, 3000, "%.0f");
-            ImGui::Button("Starter (hold)"); const bool held = ImGui::IsItemActive(); ImGui::SameLine(); if (ImGui::Button("Auto start")) autoStart = true;
+            ImGui::Checkbox("Auto revving (legacy hunting idle)", &c.autoRevving);
+            // The hold-to-start control behaves like a real starter: pressing it
+            // enables ignition and cranks; releasing it stops cranking. If the
+            // engine has not caught yet, ignition is switched back off on release.
+            ImGui::Button("Starter (hold)");
+            const bool held = ImGui::IsItemActive();
+            const bool engineRunning = e.rpm() > 700.0;
+
+            if (held) {
+                ignitionOn = true;
+                autoStart = false; // manual starter takes priority over auto-start
+            } else if (manualStarterWasHeld && !engineRunning && !autoStart) {
+                ignitionOn = false;
+            }
+            manualStarterWasHeld = held;
+            ImGui::SameLine();
+
+            // The main button reflects whether the crankshaft has actually
+            // reached running speed, not merely whether ignition is enabled.
+            if (engineRunning) {
+                if (ImGui::Button("STOP ENGINE")) {
+                    ignitionOn = false;
+                    autoStart = false;
+                    c.starter = false;
+                    c.throttle = 0.0;
+                }
+            } else {
+                if (ImGui::Button("START ENGINE")) {
+                    ignitionOn = true;
+                    autoStart = true;
+                }
+            }
             ImGui::SameLine(); if (ImGui::Button("Rebuild / reset")) dirty = true;
-            if (autoStart && e.rpm() > 700) autoStart = false; c.starter = held || autoStart;
+
+            if (autoStart && engineRunning) autoStart = false;
+            c.ignitionOn = ignitionOn;
+            c.starter = ignitionOn && !engineRunning && (held || autoStart);
+            ImGui::TextDisabled("Engine: %s", engineRunning ? "RUNNING" : (c.starter ? "STARTING" : "OFF"));
             double lg = std::log10(c.gain); SD("Volume (log10)", &lg, -3.5, -0.5, "%.2f"); c.gain = std::pow(10.0, lg);
-            double mic = 1.0; static double micD = 1.0; mic = micD; SD("Mic distance [m]", &micD, 0.1, 10, "%.2f"); if (micD != mic) e.setMic(micD);
+            const double oldMicDistance = S.micDistance;
+            SD("Mic distance [m]", &S.micDistance, 0.1, 10, "%.2f");
+            if (S.micDistance != oldMicDistance) e.setMic(S.micDistance);
         }
         if (ImGui::CollapsingHeader("Layout / geometry (rebuilds on release)", ImGuiTreeNodeFlags_DefaultOpen)) {
             const char* names[] = {"Single", "Twin 270", "Twin 360", "V-twin 90", "Triple 240", "Inline-4", "Custom"};
@@ -124,6 +285,16 @@ int main() {
             SD("Packing damping [1/s]", &c.packing, 0, 600, "%.0f"); SD("Pipe friction", &c.friction, 0, 0.15); SD("Wall heat loss [W/m2K]", &c.hw, 0, 300, "%.0f");
         }
         if (ImGui::CollapsingHeader("Valves & heat loss")) {
+            const char* valveModes[] = {"Kinematic (ideal cam)", "Spring-return (mass / spring)"};
+            int valveMode = cy.springValveMode ? 1 : 0;
+            if (ImGui::Combo("Valve actuation", &valveMode, valveModes, 2)) cy.springValveMode = valveMode == 1;
+            if (cy.springValveMode) {
+                SD("Valve mass [kg]", &cy.valveMass, 0.01, 0.12, "%.3f");
+                SD("Spring rate [N/m]", &cy.valveSpringRate, 5000, 60000, "%.0f");
+                SD("Spring preload [N]", &cy.valvePreload, 10, 250, "%.0f");
+                SD("Spring damping [Ns/m]", &cy.valveDamping, 1, 150, "%.1f");
+                SD("Seat restitution", &cy.valveSeatRestitution, 0, 0.5, "%.2f");
+            }
             SI("Intake valves", &cy.nInt, 1, 3); SI("Exhaust valves", &cy.nEx, 1, 3);
             SD("Intake open [deg]", &cy.intOpen, 300, 400, "%.0f"); SD("Intake duration", &cy.intDur, 180, 320, "%.0f"); SD("Intake lift [mm]", &cy.intLift, 0.004, 0.016, "%.1f", false, 1e3); SD("Intake valve dia [mm]", &cy.intDia, 0.015, 0.05, "%.1f", false, 1e3);
             SD("Exhaust open [deg]", &cy.exOpen, 90, 170, "%.0f"); SD("Exhaust duration", &cy.exDur, 180, 320, "%.0f"); SD("Exhaust lift [mm]", &cy.exLift, 0.004, 0.016, "%.1f", false, 1e3); SD("Exhaust valve dia [mm]", &cy.exDia, 0.015, 0.05, "%.1f", false, 1e3);
@@ -138,10 +309,22 @@ int main() {
             SD("Intake", &c.intakeGain, 0, 10, "%.2f"); SD("Valve ticks", &c.tickGain, 0, 10, "%.2f"); SD("Pops (overrun)", &c.popGain, 0, 5, "%.2f");
         }
         if (ImGui::CollapsingHeader("Quality (rebuilds)")) { int os = S.os; SI("Oversampling", &os, 1, 4, true); S.os = os; SD("Grid cell [mm]", &S.cell, 0.008, 0.04, "%.0f", true, 1e3); }
+        if (ImGui::CollapsingHeader("Custom presets", ImGuiTreeNodeFlags_DefaultOpen)) {
+            ImGui::InputText("Preset name", presetName, sizeof(presetName));
+            if (ImGui::Button("Save current settings")) {
+                const std::string path = presetPath(presetName);
+                if (!savePresetFile(path, S, c)) std::fprintf(stderr, "Could not save preset: %s\\n", path.c_str());
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Load preset")) pendingLoad = true;
+            ImGui::TextDisabled("Saved as presets/<name>.phys");
+        }
         ImGui::EndChild(); ImGui::SameLine();
         // live parameter copy (valves/heat) into the running engine
         { CylinderParams& d = e.cp; d.nInt = cy.nInt; d.nEx = cy.nEx; d.intOpen = cy.intOpen; d.intDur = cy.intDur; d.intLift = cy.intLift; d.intDia = cy.intDia;
-          d.exOpen = cy.exOpen; d.exDur = cy.exDur; d.exLift = cy.exLift; d.exDia = cy.exDia; d.cd = cy.cd; d.hScale = cy.hScale; }
+          d.exOpen = cy.exOpen; d.exDur = cy.exDur; d.exLift = cy.exLift; d.exDia = cy.exDia; d.cd = cy.cd; d.hScale = cy.hScale;
+          d.springValveMode = cy.springValveMode; d.valveMass = cy.valveMass; d.valveSpringRate = cy.valveSpringRate;
+          d.valvePreload = cy.valvePreload; d.valveDamping = cy.valveDamping; d.valveSeatRestitution = cy.valveSeatRestitution; }
         ImGui::BeginChild("monitor", {0, 0}, ImGuiChildFlags_Borders);
         const Cylinder& cl = e.cylinder(0); const double mic = e.micPk;
         ImGui::Text("RPM %.0f | crank %.0f deg | cyl p %.1f bar | T %.0f K | peak p (last cycle) %.1f bar | torque %.1f Nm | power %.1f kW | MAP %.0f kPa | exh T %.0f K",
@@ -175,7 +358,18 @@ int main() {
         ImGui::EndChild(); ImGui::End(); ImGui::Render();
         int dw, dh; glfwGetFramebufferSize(win, &dw, &dh); glViewport(0, 0, dw, dh); glClearColor(0.06f, 0.06f, 0.07f, 1); glClear(GL_COLOR_BUFFER_BIT);
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData()); glfwSwapBuffers(win);
-        if (dirty) { dirty = false; rebuild(); }
+        if (pendingLoad) {
+            pendingLoad = false;
+            Structure loadedS; Controls loadedC;
+            const std::string path = presetPath(presetName);
+            if (loadPresetFile(path, loadedS, loadedC)) {
+                S = std::move(loadedS);
+                auto n = std::make_unique<Engine>(FS, S);
+                n->ctl = loadedC; n->ctl.ignitionOn = false; n->ctl.starter = false;
+                { std::lock_guard<std::mutex> lk(mtx); eng.swap(n); }
+                autoStart = false; ignitionOn = false; manualStarterWasHeld = false; loadedC.starter = false; loadedC.ignitionOn = false; dirty = false;
+            } else std::fprintf(stderr, "Could not load preset: %s\\n", path.c_str());
+        } else if (dirty) { dirty = false; rebuild(); }
     }
     running = false; th.join(); ma_device_uninit(&dev);
     ImGui_ImplOpenGL3_Shutdown(); ImGui_ImplGlfw_Shutdown(); ImGui::DestroyContext(); glfwDestroyWindow(win); glfwTerminate();
