@@ -1,121 +1,166 @@
 #pragma once
-// Couples cylinder + exhaust pipe + virtual microphone. render() produces audio samples.
-// Also records telemetry (cylinder p/V/theta, mic pressure) in lock-free rings for a UI to read.
-#include <atomic>
-#include <mutex>
+// Multi-cylinder engine: 0-D cylinders + intake plenum + 1-D exhaust, free-running crank, ECU, and a physical sound chain
+// (exhaust monopole + intake mouth + jet turbulence + block resonance + valve ticks), oversampled with a FIR decimator.
+#include <cstdint>
 #include <vector>
 #include "cylinder.hpp"
-#include "pipe.hpp"
+#include "exhaust.hpp"
 namespace phys {
-struct Controls {
-    double rpm = 3500, throttle = 0.7, sparkBTDC = 25, afr = 13.5;
-    double burnDur = 50, wiebeM = 2.0, combEff = 0.95;
+struct Structure {
+    std::vector<double> offsets{0, 270};          // firing offsets [deg of 720]
+    CylinderParams cyl{0.080, 0.0686, 0.1155, 11.5};
+    double thrDia = 0.045, plenumL = 3.0, inertia = 0.08;
+    double priDia = 0.040, priL = 0.45, colDia = 0, colL = 0.2, coneL = 0.1, chamDia = 0, chamL = 0.3, tailDia = 0, tailL = 0.4;   // 0 = auto
+    int os = 2; double cell = 0.02;
+    double D_col() const { return colDia > 0 ? colDia : priDia * std::sqrt((double)offsets.size()) * 0.8; }
+    double D_cham() const { return chamDia > 0 ? chamDia : 2.5 * D_col(); }
+    double D_tail() const { return tailDia > 0 ? tailDia : 0.9 * D_col(); }
 };
-using Profile = std::vector<std::pair<double, double>>;
-
+struct Controls {
+    double throttle = 0.7, sparkBTDC = 28, afr = 13.5, burnDur = 65, wiebeM = 2.0, combEff = 0.9;
+    double holdRpm = 0, idleRpm = 1100; bool starter = false;
+    double packing = 150, friction = 0.03, hw = 80;
+    double exhGain = 1, jetGain = 1, blockGain = 1, intakeGain = 1, tickGain = 1, popGain = 1, gain = 0.02;
+};
+struct Reso {   // 2nd-order resonator (impulse-response form)
+    double a1 = 0, a2 = 0, y1 = 0, y2 = 0;
+    void set(double f, double Q, double fs) { const double r = std::exp(-kPi * f / Q / fs); a1 = 2 * r * std::cos(2 * kPi * f / fs); a2 = -r * r; }
+    double step(double x) { const double y = x + a1 * y1 + a2 * y2; y2 = y1; y1 = y; return y; }
+};
 class Engine {
 public:
-    static constexpr int kRing = 16384;
-    Controls ctl;
-    Cylinder cyl;
-    Pipe pipe;
-    double gain = 0.05;   // Pa -> full scale
-    double lpfHz = 8000;  // gentle output low-pass (removes grid-scale numerical edges)
-    // telemetry (written by render(), read by UI; benign races on floats)
-    std::vector<float> tV, tP, tTh, tMic;   // cc, bar, crank deg (0..720), Pa at mic (pre-gain)
-    std::atomic<unsigned> tWr{0};
-    double mdotEx = 0;                      // last exhaust-valve mass flow [kg/s]
-    std::mutex geomMtx;                     // held while pipe/cylinder are being rebuilt
-
-    Engine(double sampleRate, double micDist = 1.0, double cell = 0.01)
-        : pipe({{0.0, 0.040}, {0.45, 0.040}, {0.55, 0.090}, {0.85, 0.090}, {0.95, 0.040}, {1.40, 0.040}}, cell),
-          fs(sampleRate), delayBuf(8192, 0.0) {
-        tV.assign(kRing, 0); tP.assign(kRing, 1); tTh.assign(kRing, 0); tMic.assign(kRing, 0);
-        setMic(micDist);
+    Controls ctl; CylinderParams cp;   // cp declared before fs/fo (init order)
+    double pPeakCyl = 0, mEndOut = 0; long pops = 0;
+    Engine(double fs_, const Structure& s) : S(s), cp(s.cyl), fs(fs_), fo(fs_ * s.os),
+        ex((int)s.offsets.size(), {{0, s.priDia}, {s.priL, s.priDia}}, colProf(s), s.cell, s.D_tail()), delayBuf(8192, 0.0) {
+        n = (int)S.offsets.size();
+        for (int i = 0; i < n; ++i) cyl.emplace_back(cp);
+        st.assign(n, CS()); mdot.assign(n, 0.0); Tc.assign(n, 500.0);
+        theta = 360.0; omega = 20.0; J = S.inertia; Vp = S.plenumL * 1e-3; micR = 1.0; delay = micR / 343.0 * fs;
+        taps = 48 * S.os + 1; h.resize(taps); hist.assign(taps, 0.0); double sum = 0; const double fc = 0.45 / S.os;
+        for (int t = 0; t < taps; ++t) { const double x = t - 0.5 * (taps - 1), a = 2 * kPi * t / (taps - 1);
+            h[t] = (x == 0 ? 2 * fc : std::sin(2 * kPi * fc * x) / (kPi * x)) * (0.42 - 0.5 * std::cos(a) + 0.08 * std::cos(2 * a)); sum += h[t]; }
+        for (double& v : h) v /= sum;
+        const double fl = std::min(0.5 * fo, 0.6 * 343.0 / (kPi * S.D_tail()));   // open-end radiation roll-off ~ c/(pi D)
+        aR = 1.0 - std::exp(-2 * kPi * fl / fo); aJ = 0; rb[0].set(450, 3, fo); rb[1].set(1500, 5, fo); rt.set(2800, 6, fo);
     }
-    void setMic(double r) { micR = std::clamp(r, 0.1, 20.0); delay = micR / 343.0 * fs; }
-    double sampleRate() const { return fs; }
-    double crank() const { return std::fmod(theta, 720.0); }
-    double burnFrac() const { return xPrev; }
-    bool isBurning() const { return burning; }
+    double rpm() const { return omega * 30.0 / kPi; }
+    double displacement() const { double v = 0; for (const auto& c : cyl) v += c.Ap * c.P.stroke; return v; }
+    double brakeNm() const { return brake; }
+    double powerKW() const { return brake * omega * 1e-3; }
+    double pMan() const { return pman; }
+    double exhaustT() const { return exT; }
+    double plate() const { return 0.0008 + 0.9992 * std::pow(thr, 2.5); }
+    const Cylinder& cylinder(int i) const { return cyl[i]; }
+    const Exhaust& exhaust() const { return ex; }
 
-    // Structural change (bore/stroke/CR/pipe geometry): rebuilds and resets the simulation.
-    void rebuild(const CylinderParams& cp, const Profile& prof, double cell) {
-        std::lock_guard<std::mutex> lk(geomMtx);
-        cyl = Cylinder(cp);
-        pipe = Pipe(prof, cell);
-        theta = 360.0; mPrev = 0; lp = 0; burning = false; xPrev = 0; mdotEx = 0;
-        std::fill(delayBuf.begin(), delayBuf.end(), 0.0);
-    }
-
-    void render(float* out, int n) {
-        for (int i = 0; i < n; ++i) {
-            const double dta = 1.0 / fs;
-            const int ns = std::max(1, (int)std::ceil(dta * pipe.maxSpeed() / (0.8 * pipe.dx)));
-            const double dt = dta / ns;
-            double mAcc = 0;
-            for (int s = 0; s < ns; ++s) { step(dt); mAcc += pipe.mEnd; }
-            const double mAvg = mAcc / ns;                     // box-filter = cheap anti-alias
-            const double dmdt = (mAvg - mPrev) * fs; mPrev = mAvg;
-            const double pMic = dmdt / (2.0 * kPi * micR);     // monopole, half-space (ground)
-            delayBuf[wr] = pMic;                               // fractional delay line (r/c)
+    void render(float* out, int nOut) {
+        for (auto& c : cyl) c.P = cp;
+        ex.setLoss(ctl.hw, 400.0, ctl.friction, ctl.packing);
+        for (int i = 0; i < nOut; ++i) {
+            ecu();
+            for (int k = 0; k < S.os; ++k) { hist[hw] = fine(); hw = (hw + 1) % taps; }
+            double y = 0; for (int t = 0; t < taps; ++t) y += h[t] * hist[(hw - 1 - t + 2 * taps) % taps];
+            delayBuf[wr] = y;
             double rp = (double)wr - delay; while (rp < 0) rp += (double)delayBuf.size();
             const size_t i0 = (size_t)rp, i1 = (i0 + 1) % delayBuf.size(); const double f = rp - (double)i0;
-            const double y = (1 - f) * delayBuf[i0] + f * delayBuf[i1];
-            const double a = 1.0 - std::exp(-2.0 * kPi * lpfHz / fs);
-            lp += a * (y - lp);
-            out[i] = (float)(gain * lp);
+            out[i] = (float)(ctl.gain * ((1 - f) * delayBuf[i0] + f * delayBuf[i1]));
             wr = (wr + 1) % delayBuf.size();
-            const unsigned w = tWr.load(std::memory_order_relaxed);
-            const unsigned k = w % kRing;
-            tV[k] = (float)(cyl.V * 1e6); tP[k] = (float)(cyl.p * 1e-5);
-            tTh[k] = (float)crank(); tMic[k] = (float)lp;
-            tWr.store(w + 1, std::memory_order_release);
         }
     }
-
 private:
-    double lp = 0, fs, micR = 1, delay = 0, theta = 360.0, mPrev = 0;
-    std::vector<double> delayBuf; size_t wr = 0;
-    bool burning = false; double burnAngle = 0, mfBurnTot = 0, xPrev = 0;
-
-    double wiebe(double rel) const {
-        if (rel <= 0) return 0;
-        if (rel >= ctl.burnDur) return 1;
-        return 1.0 - std::exp(-6.908 * std::pow(rel / ctl.burnDur, ctl.wiebeM + 1.0));
+    struct CS { bool burning = false, mis = false, exO = false, inO = false; double ang = 0, mfTot = 0, xPrev = 0, mul = 1; };
+    Structure S; double fs, fo; std::vector<Cylinder> cyl; Exhaust ex; std::vector<CS> st; std::vector<double> mdot, Tc;
+    int n = 0, taps = 0; size_t hw = 0, wr = 0;
+    double theta = 360, omega = 0, J = 0.08, Vp = 3e-3, pman = kPamb, thr = 0, idleInt = 0, brake = 0, brakeI = 0, exT = 500, exFuel = 0;
+    double micR = 1, delay = 0, mPrev = 0, mThrPrev = 0, radLp = 0, radL2 = 0, radL3 = 0, aR = 1, aJ = 0, jetLp = 0, uS = 0, tickImp = 0;
+    std::vector<double> h, hist, delayBuf; Reso rb[2], rt; uint32_t rng = 2463534242u;
+    double urand() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng * (1.0 / 4294967296.0); }
+    double nrand() { return (urand() + urand() + urand() + urand() - 2.0) * 1.732; }
+    static Profile colProf(const Structure& s) {
+        const double x1 = s.colL, x2 = x1 + s.coneL, x3 = x2 + s.chamL, x4 = x3 + s.coneL, x5 = x4 + s.tailL;
+        return {{0, s.D_col()}, {x1, s.D_col()}, {x2, s.D_cham()}, {x3, s.D_cham()}, {x4, s.D_tail()}, {x5, s.D_tail()}};
     }
-    void step(double dt) {
-        const CylinderParams& P = cyl.P;
-        const double dth = ctl.rpm * 6.0 * dt, th0 = theta;
-        theta += dth;
-        const double ph = std::fmod(theta, 720.0), sp = 720.0 - ctl.sparkBTDC;
-        if (!burning && std::floor((theta - sp) / 720.0) > std::floor((th0 - sp) / 720.0)) {
-            mfBurnTot = std::min(cyl.mf, cyl.airMass() / kAFRst);
-            burning = mfBurnTot > 1e-9; burnAngle = 0; xPrev = 0;
+    double wiebe(double rel, double dur) const {
+        if (rel <= 0) return 0; if (rel >= dur) return 1;
+        return 1.0 - std::exp(-6.908 * std::pow(rel / dur, ctl.wiebeM + 1.0));
+    }
+    void ecu() {   // idle governor + dyno (hold-rpm brake) + starter
+        const double r = rpm(), err = ctl.idleRpm - r;
+        idleInt = std::clamp(idleInt + err * 4e-8, 0.0, 0.25);
+        thr = std::max(ctl.throttle, std::clamp(idleInt + (r < ctl.idleRpm ? 1e-4 * err : 0.0), 0.0, 1.0));
+        if (ctl.holdRpm > 0) { const double e = r - ctl.holdRpm; brakeI = std::clamp(brakeI + e * 1.0 / fs, 0.0, 600.0); brake = std::clamp(0.1 * e + brakeI, 0.0, 600.0); }
+        else brake = brakeI = 0;
+    }
+    double fine() {
+        const double dt = 1.0 / fo, dth = omega * dt * 57.29577951;
+        const double adv = ctl.sparkBTDC * (0.55 + 0.45 * std::clamp((pman - 30e3) / 50e3, 0.0, 1.0));
+        const double sp = std::fmod(720.0 - adv + 1440.0, 720.0);
+        const bool overrun = thr < 0.05 && rpm() > 1800 && ctl.popGain > 0;
+        theta += dth; double Wg = 0, mInSum = 0, dpdt = 0; const double Vd = displacement();
+        for (int i = 0; i < n; ++i) {
+            Cylinder& c = cyl[i]; CS& s = st[i]; const CylinderParams& P = c.P;
+            const double thi = theta - S.offsets[i], ph = std::fmod(thi + 1440.0, 720.0);
+            if (!s.burning && std::floor((thi - sp) / 720.0) > std::floor((thi - dth - sp) / 720.0)) {
+                s.mfTot = std::min(c.mf, c.airMass() / kAFRst);
+                s.mis = overrun && urand() < 0.2 * ctl.popGain;
+                if (s.mis) ++pops;
+                s.burning = s.mfTot > 1e-9 && !s.mis; s.ang = 0; s.xPrev = 0;
+                s.mul = std::clamp(1.0 + (0.04 + 0.5 * c.yb()) * nrand(), 0.6, 1.8);   // burn-rate variation grows with residual gas
+            }
+            const double Vold = c.V, Vnew = c.volume(std::fmod(ph, 360.0));
+            const double Ain = valveArea(ph, P.intOpen, P.intDur, P.intLift, P.intDia, P.cd, P.nInt);
+            const double Aex = valveArea(ph, P.exOpen, P.exDur, P.exLift, P.exDia, P.cd, P.nEx);
+            const bool ein = Ain > 0, eex = Aex > 0;
+            if (s.inO && !ein) tickImp += 0.4 * omega / 600.0; if (s.exO && !eex) tickImp += 0.4 * omega / 600.0;   // seating impacts
+            if (!s.exO && eex && s.mis) exFuel += c.mf;
+            s.inO = ein; s.exO = eex;
+            Pipe& pp = ex.pri[i];
+            const double gc = c.gamma(), Rc = c.R(), lim = 0.3 * c.m / dt;
+            double mIn = 0, mOut = 0;
+            if (ein) mIn = std::clamp(signedFlow(Ain, pman, kTamb, 1.4, kRair, c.p, c.T, gc, Rc), -lim, lim);
+            if (eex) mOut = std::clamp(signedFlow(Aex, c.p, c.T, gc, Rc, pp.p0(), pp.T0(), pp.g, pp.R), -lim, lim);
+            double Qc = 0;
+            if (s.burning) {
+                s.ang += dth; const double x = wiebe(s.ang, ctl.burnDur * s.mul), dmf = s.mfTot * (x - s.xPrev);
+                s.xPrev = x; c.burn(dmf); Qc = dmf * kLHV * ctl.combEff; if (s.ang >= ctl.burnDur * s.mul) s.burning = false;
+            }
+            c.sp = 2.0 * P.stroke * rpm() / 60.0; const double p0 = c.p;
+            c.advance(dt, Vnew, mIn, kTamb, 1.0 / (1.0 + ctl.afr), mOut, pp.hCell0(), Qc);
+            mdot[i] = mOut; Tc[i] = c.T; mInSum += mIn; dpdt += (c.p - p0) / dt; Wg += (c.p - kPamb) * (Vnew - Vold);
+            pPeakCyl = std::max(pPeakCyl, c.p);
         }
-        const double Vnew = cyl.volume(std::fmod(theta, 360.0));
-        const double Ain = valveArea(ph, P.intOpen, P.intDur, P.intLift, P.intDia, P.cd);
-        const double Aex = valveArea(ph, P.exOpen, P.exDur, P.exLift, P.exDia, P.cd);
-        const double gc = cyl.gamma(), Rc = cyl.R(), lim = 0.3 * cyl.m / dt;
-        double mIn = 0, mOut = 0;
-        if (Ain > 0) {
-            const double pInt = kPamb * (0.3 + 0.7 * ctl.throttle);
-            mIn = signedFlow(Ain, pInt, kTamb, 1.4, kRair, cyl.p, cyl.T, gc, Rc);
-        }
-        if (Aex > 0)
-            mOut = signedFlow(Aex, cyl.p, cyl.T, gc, Rc, pipe.p0(), pipe.T0(), pipe.g, pipe.R);
-        mIn = std::clamp(mIn, -lim, lim); mOut = std::clamp(mOut, -lim, lim);
-        mdotEx = mOut;
-        double Qc = 0;
-        if (burning) {
-            burnAngle += dth;
-            const double x = wiebe(burnAngle), dmf = mfBurnTot * (x - xPrev);
-            xPrev = x; cyl.burn(dmf); Qc = dmf * kLHV * ctl.combEff;
-            if (burnAngle >= ctl.burnDur) burning = false;
-        }
-        const double Tc = cyl.T, hBack = pipe.hCell0();
-        cyl.advance(dt, Vnew, mIn, kTamb, 1.0 / (1.0 + ctl.afr), mOut, hBack, Qc);
-        pipe.step(dt, mOut, Tc);
+        // intake: ambient -> throttle -> plenum -> valves
+        const double Athr = 0.7 * 0.25 * kPi * S.thrDia * S.thrDia * plate();
+        const double mThr = signedFlow(Athr, kPamb, kTamb, 1.4, kRair, pman, kTamb, 1.4, kRair);
+        pman = std::clamp(pman + kRair * kTamb / Vp * (mThr - mInSum) * dt, 5e3, 3e5);
+        // crank dynamics
+        const double rp = rpm(), fmep = 0.5e5 + 0.9e5 * rp / 6000.0, Tf = omega > 0 ? fmep * Vd / (4 * kPi) : 0;
+        const double Ts = ctl.starter ? 40.0 : 0.0, Tg = omega > 2 ? Wg / (omega * dt) : 0.0;
+        omega = std::max(0.0, omega + dt * (Tg - Tf - brake + Ts) / J);
+        exT += 2e-4 * (ex.pri[0].T0() - exT);
+        // exhaust (sub-stepped to the CFL limit)
+        const int ns = std::max(1, (int)std::ceil(dt * ex.maxSpeed() / (0.8 * ex.dxMin())));
+        double mA = 0; for (int s2 = 0; s2 < ns; ++s2) { ex.step(dt / ns, mdot, Tc); mA += ex.mEnd; }
+        mA /= ns; mEndOut = mA;
+        double pops_p = 0;
+        if (exFuel > 1e-9 && ex.pri[0].T0() > 700) {   // unburnt fuel igniting in the hot exhaust: energy injected near the collector inlet
+            const double dm = exFuel * std::min(1.0, 400.0 * dt); exFuel -= dm; const double E = dm * kLHV * 0.3;
+            for (int k = 0; k < 3; ++k) ex.col.U[2 + k].e += E / 3.0 / (ex.col.Ac[k] * ex.col.dx);
+        } (void)pops_p;
+        // sound sources at the mic (distance micR)
+        const double inv = 1.0 / (2.0 * kPi * micR);
+        const double dm = (mA - mPrev) * fo * inv; mPrev = mA;
+        radLp += aR * (dm - radLp); radL2 += aR * (radLp - radL2); radL3 += aR * (radL2 - radL3);   // radiation / HF roll-off (3 poles)
+        const double u = std::fabs(ex.uEnd); uS += 2e-3 * (u - uS);
+        const double fj = std::clamp(0.25 * uS / ex.tailDia, 100.0, 8000.0); aJ = 1.0 - std::exp(-2 * kPi * fj / fo);
+        jetLp += aJ * ((2 * urand() - 1) - jetLp);
+        const double jet = 0.17 * 1.2 * uS * uS * (uS / 343.0) * (uS / 343.0) * (ex.tailDia / micR) * jetLp;
+        const double blk = 6e-13 * (rb[0].step(dpdt) + rb[1].step(dpdt));
+        const double ti = tickImp; tickImp = 0;
+        const double tck = 0.5 * rt.step(ti);
+        const double inp = 0.8 * (mThr - mThrPrev) * fo * inv; mThrPrev = mThr;
+        return ctl.exhGain * radL3 + ctl.jetGain * jet + ctl.blockGain * blk + ctl.intakeGain * inp + ctl.tickGain * tck;
     }
 };
 }  // namespace phys
