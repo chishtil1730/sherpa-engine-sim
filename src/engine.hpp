@@ -1,6 +1,7 @@
 #pragma once
 // Multi-cylinder engine: 0-D cylinders + intake plenum + 1-D exhaust, free-running crank, ECU, and a physical sound chain
 // (exhaust monopole + intake mouth + jet turbulence + block resonance + valve ticks), oversampled with a FIR decimator.
+#include <atomic>
 #include <cstdint>
 #include <vector>
 #include "cylinder.hpp"
@@ -36,6 +37,7 @@ public:
         n = (int)S.offsets.size();
         for (int i = 0; i < n; ++i) cyl.emplace_back(cp);
         st.assign(n, CS()); mdot.assign(n, 0.0); Tc.assign(n, 500.0);
+        tV.assign(kF, 0); tP.assign(kF, 1); tTh.assign(kF, 0); tMic.assign(kA, 0);
         theta = 360.0; omega = 20.0; J = S.inertia; Vp = S.plenumL * 1e-3; micR = 1.0; delay = micR / 343.0 * fs;
         taps = 48 * S.os + 1; h.resize(taps); hist.assign(taps, 0.0); double sum = 0; const double fc = 0.45 / S.os;
         for (int t = 0; t < taps; ++t) { const double x = t - 0.5 * (taps - 1), a = 2 * kPi * t / (taps - 1);
@@ -43,6 +45,20 @@ public:
         for (double& v : h) v /= sum;
         const double fl = std::min(0.5 * fo, 0.6 * 343.0 / (kPi * S.D_tail()));   // open-end radiation roll-off ~ c/(pi D)
         aR = 1.0 - std::exp(-2 * kPi * fl / fo); aJ = 0; rb[0].set(450, 3, fo); rb[1].set(1500, 5, fo); rt.set(2800, 6, fo);
+    }
+    // telemetry for a UI: cylinder 0 (fine rate) and mic (audio rate, Pa pre-gain), lock-free rings
+    static constexpr unsigned kF = 32768, kA = 8192;
+    std::vector<float> tV, tP, tTh, tMic; std::atomic<unsigned> tWr{0}, tWa{0};
+    double micPk = 0, outPk = 0, pkLast = 0;
+    void setMic(double r) { micR = std::clamp(r, 0.1, 20.0); delay = micR / 343.0 * fs; }
+    double crankDeg() const { return std::fmod(theta - S.offsets[0] + 1440.0, 720.0); }
+    double exhaustFlow() const { return mEndOut; }
+    void exhProfile(std::vector<float>& x, std::vector<float>& pbar, std::vector<float>& dmm) const {   // primary 0, then collector
+        x.clear(); pbar.clear(); dmm.clear(); double x0 = 0;
+        for (const Pipe* p : {&ex.pri[0], &ex.col}) {
+            for (int k = 0; k < p->N; ++k) { x.push_back((float)(x0 + (k + 0.5) * p->dx)); pbar.push_back((float)(p->toPrim(p->U[k + 2]).p * 1e-5)); dmm.push_back((float)(std::sqrt(4.0 * p->Ac[k] / kPi) * 1e3)); }
+            x0 += p->N * p->dx;
+        }
     }
     double rpm() const { return omega * 30.0 / kPi; }
     double displacement() const { double v = 0; for (const auto& c : cyl) v += c.Ap * c.P.stroke; return v; }
@@ -61,6 +77,8 @@ public:
             ecu();
             for (int k = 0; k < S.os; ++k) { hist[hw] = fine(); hw = (hw + 1) % taps; }
             double y = 0; for (int t = 0; t < taps; ++t) y += h[t] * hist[(hw - 1 - t + 2 * taps) % taps];
+            { const unsigned a = tWa.load(std::memory_order_relaxed); tMic[a & (kA - 1)] = (float)y; tWa.store(a + 1, std::memory_order_release); }
+            micPk = std::max(std::fabs(y), micPk * 0.9999); outPk = std::max(ctl.gain * std::fabs(y), outPk * 0.9999);
             delayBuf[wr] = y;
             double rp = (double)wr - delay; while (rp < 0) rp += (double)delayBuf.size();
             const size_t i0 = (size_t)rp, i1 = (i0 + 1) % delayBuf.size(); const double f = rp - (double)i0;
@@ -73,7 +91,7 @@ private:
     Structure S; double fs, fo; std::vector<Cylinder> cyl; Exhaust ex; std::vector<CS> st; std::vector<double> mdot, Tc;
     int n = 0, taps = 0; size_t hw = 0, wr = 0;
     double theta = 360, omega = 0, J = 0.08, Vp = 3e-3, pman = kPamb, thr = 0, idleInt = 0, brake = 0, brakeI = 0, exT = 500, exFuel = 0;
-    double micR = 1, delay = 0, mPrev = 0, mThrPrev = 0, radLp = 0, radL2 = 0, radL3 = 0, aR = 1, aJ = 0, jetLp = 0, uS = 0, tickImp = 0;
+    double pkRun = 0, prevPh0 = 0, micR = 1, delay = 0, mPrev = 0, mThrPrev = 0, radLp = 0, radL2 = 0, radL3 = 0, aR = 1, aJ = 0, jetLp = 0, uS = 0, tickImp = 0;
     std::vector<double> h, hist, delayBuf; Reso rb[2], rt; uint32_t rng = 2463534242u;
     double urand() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng * (1.0 / 4294967296.0); }
     double nrand() { return (urand() + urand() + urand() + urand() - 2.0) * 1.732; }
@@ -97,7 +115,7 @@ private:
         const double adv = ctl.sparkBTDC * (0.55 + 0.45 * std::clamp((pman - 30e3) / 50e3, 0.0, 1.0));
         const double sp = std::fmod(720.0 - adv + 1440.0, 720.0);
         const bool overrun = thr < 0.05 && rpm() > 1800 && ctl.popGain > 0;
-        theta += dth; double Wg = 0, mInSum = 0, dpdt = 0; const double Vd = displacement();
+        theta += dth; double ph0 = 0, Wg = 0, mInSum = 0, dpdt = 0; const double Vd = displacement();
         for (int i = 0; i < n; ++i) {
             Cylinder& c = cyl[i]; CS& s = st[i]; const CylinderParams& P = c.P;
             const double thi = theta - S.offsets[i], ph = std::fmod(thi + 1440.0, 720.0);
@@ -129,7 +147,9 @@ private:
             c.advance(dt, Vnew, mIn, kTamb, 1.0 / (1.0 + ctl.afr), mOut, pp.hCell0(), Qc);
             mdot[i] = mOut; Tc[i] = c.T; mInSum += mIn; dpdt += (c.p - p0) / dt; Wg += (c.p - kPamb) * (Vnew - Vold);
             pPeakCyl = std::max(pPeakCyl, c.p);
+            if (i == 0) { ph0 = ph; if (ph < prevPh0) { pkLast = pkRun; pkRun = 0; } prevPh0 = ph; pkRun = std::max(pkRun, c.p); }
         }
+        { const unsigned w = tWr.load(std::memory_order_relaxed), k = w & (kF - 1); tV[k] = (float)(cyl[0].V * 1e6); tP[k] = (float)(cyl[0].p * 1e-5); tTh[k] = (float)ph0; tWr.store(w + 1, std::memory_order_release); }
         // intake: ambient -> throttle -> plenum -> valves
         const double Athr = 0.7 * 0.25 * kPi * S.thrDia * S.thrDia * plate();
         const double mThr = signedFlow(Athr, kPamb, kTamb, 1.4, kRair, pman, kTamb, 1.4, kRair);
