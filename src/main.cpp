@@ -430,7 +430,9 @@ int main() {
     // One live sample per 50-RPM bin; bins are refreshed as the engine sweeps through them.
     std::vector<float> dynoRpm(281, 0.0f), dynoTorque(281, 0.0f), dynoPower(281, 0.0f);
     std::vector<unsigned char> dynoValid(281, 0);
-    double lastDynoSample = -1.0;
+    std::vector<std::uint32_t> dynoBinSamples(281, 0);
+    std::uint64_t dynoSampleIdSeen = 0;
+    std::uint64_t dynoTotalSamples = 0;
     // GUI-only dyno sweep state. The engine's existing hold-RPM brake controller
     // is used as the dynamometer load; no engine equations or output calculations change.
     bool dynoRunActive = false;
@@ -674,12 +676,14 @@ int main() {
                 std::lock_guard<std::mutex> startLock(mtx);
                 if (e.rpm() > 700.0) {
                     std::fill(dynoValid.begin(), dynoValid.end(), 0);
+                    std::fill(dynoBinSamples.begin(), dynoBinSamples.end(), 0);
+                    dynoTotalSamples = 0;
+                    dynoSampleIdSeen = e.shaftSampleId();
                     dynoOriginalHoldRpm = c.holdRpm;
                     dynoSweepStartRpm = std::max(1000.0, c.idleRpm + 200.0);
                     dynoSweepStartTime = dynoNow;
                     dynoRunActive = true;
                     c.holdRpm = dynoSweepStartRpm;
-                    lastDynoSample = dynoNow;
                 }
             }
         } else {
@@ -693,26 +697,49 @@ int main() {
             ImGui::Text("Sweep: %.0f -> %.0f RPM  |  %.0f%%", dynoSweepStartRpm, dynoSweepEndRpm, progress * 100.0);
         }
         ImGui::SameLine();
-        if (ImGui::Button("Clear dyno curve")) { std::fill(dynoValid.begin(), dynoValid.end(), 0); }
+        if (ImGui::Button("Clear dyno curve")) {
+            std::fill(dynoValid.begin(), dynoValid.end(), 0);
+            std::fill(dynoBinSamples.begin(), dynoBinSamples.end(), 0);
+            dynoTotalSamples = 0;
+        }
         ImGui::SameLine();
-        ImGui::TextDisabled("Set throttle before the run; dyno sweep keeps it unchanged.");
+        ImGui::TextDisabled("Full-throttle sweep; samples are taken once per completed 720-degree engine cycle.");
 
-        // Read only the engine's existing brake-torque and power outputs. Samples are
-        // indexed by measured RPM, not by the requested hold target.
-        if (dynoNow - lastDynoSample >= 0.08) {
+        // Use cycle-synchronous engine output, not an arbitrary 80-ms GUI snapshot.
+        // Average all observed completed-cycle samples within each 50-RPM bin.
+        double diagTargetRpm = 0.0, diagActualRpm = 0.0, diagThrottle = 0.0;
+        double diagBrakeLoad = 0.0, diagOutputRpm = 0.0;
+        {
             std::lock_guard<std::mutex> sampleLock(mtx);
-            const double sampleRpm = e.rpm();
-            if (sampleRpm > 700.0 && dynoRunActive) {
-                const int bin = std::clamp((int)std::lround(sampleRpm / 50.0), 0, 280);
-                dynoRpm[bin] = (float)sampleRpm;
-                dynoTorque[bin] = (float)e.brakeNm();
-                dynoPower[bin] = (float)e.powerKW();
-                dynoValid[bin] = 1;
+            const std::uint64_t sampleId = e.shaftSampleId();
+            if (dynoRunActive && sampleId != dynoSampleIdSeen) {
+                const double sampleRpm = e.shaftRpm();
+                if (sampleRpm > 700.0 && sampleRpm <= 14000.0) {
+                    const int bin = std::clamp((int)std::lround(sampleRpm / 50.0), 0, 280);
+                    const std::uint32_t n = dynoBinSamples[bin];
+                    dynoRpm[bin] = (dynoRpm[bin] * n + (float)sampleRpm) / (n + 1);
+                    dynoTorque[bin] = (dynoTorque[bin] * n + (float)e.brakeNm()) / (n + 1);
+                    dynoPower[bin] = (dynoPower[bin] * n + (float)e.powerKW()) / (n + 1);
+                    dynoBinSamples[bin] = n + 1;
+                    dynoValid[bin] = 1;
+                    ++dynoTotalSamples;
+                }
+                dynoSampleIdSeen = sampleId;
             }
-            lastDynoSample = dynoNow;
+            diagTargetRpm = c.holdRpm;
+            diagActualRpm = e.rpm();
+            diagThrottle = c.throttle;
+            diagBrakeLoad = e.dynoBrakeNm();
+            diagOutputRpm = e.shaftRpm();
         }
         const ImVec2 dynoAvail = ImGui::GetContentRegionAvail();
         dynoPlot(dynoRpm, dynoTorque, dynoPower, dynoValid, ImVec2(std::max(240.0f, dynoAvail.x - 8.0f), 300.0f), dynoPowerUnit);
+        int populatedBins = 0;
+        for (unsigned char valid : dynoValid) populatedBins += valid != 0;
+        ImGui::Text("Dyno diagnostics | target %.0f RPM | actual %.0f RPM | throttle %.0f%% | brake load %.2f Nm",
+                    diagTargetRpm, diagActualRpm, diagThrottle * 100.0, diagBrakeLoad);
+        ImGui::Text("Cycle samples: %llu | populated 50-RPM bins: %d / 281 | output sample RPM: %.0f",
+                    (unsigned long long)dynoTotalSamples, populatedBins, diagOutputRpm);
         const Cylinder& cl = e.cylinder(0); const double mic = e.micPk;
         ImGui::Text("RPM %.0f | crank %.0f deg | cyl p %.1f bar | T %.0f K | peak p (last cycle) %.1f bar | torque %.1f Nm | power %.1f kW | MAP %.0f kPa | exh T %.0f K",
                     e.rpm(), e.crankDeg(), cl.p / 1e5, cl.T, e.pkLast / 1e5, e.brakeNm(), e.powerKW(), e.pMan() / 1e3, e.exhaustT());
@@ -756,12 +783,12 @@ int main() {
                 n->ctl = loadedC; n->ctl.ignitionOn = false; n->ctl.starter = false;
                 { std::lock_guard<std::mutex> lk(mtx); eng.swap(n); }
                 autoStart = false; ignitionOn = false; manualStarterWasHeld = false; loadedC.starter = false; loadedC.ignitionOn = false; dirty = false;
-                preset = 6; std::fill(dynoValid.begin(), dynoValid.end(), 0);
+                preset = 6; std::fill(dynoValid.begin(), dynoValid.end(), 0); std::fill(dynoBinSamples.begin(), dynoBinSamples.end(), 0); dynoTotalSamples = 0;
                 setMsg(true, "Loaded " + sanitizePresetName(presetName)); refreshPresets();
             } else setMsg(false, "Could not load " + sanitizePresetName(presetName) + " (missing or invalid file)");
         } else if (dirty) {
             if (dynoRunActive) { std::lock_guard<std::mutex> lk(mtx); c.holdRpm = dynoOriginalHoldRpm; dynoRunActive = false; }
-            dirty = false; rebuild(); std::fill(dynoValid.begin(), dynoValid.end(), 0);
+            dirty = false; rebuild(); std::fill(dynoValid.begin(), dynoValid.end(), 0); std::fill(dynoBinSamples.begin(), dynoBinSamples.end(), 0); dynoTotalSamples = 0;
         }
     }
     running = false; th.join(); ma_device_uninit(&dev);
