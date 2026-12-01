@@ -62,8 +62,11 @@ public:
     }
     double rpm() const { return omega * 30.0 / kPi; }
     double displacement() const { double v = 0; for (const auto& c : cyl) v += c.Ap * c.P.stroke; return v; }
-    double brakeNm() const { return brake; }
-    double powerKW() const { return brake * omega * 1e-3; }
+    // Engine output torque, averaged over a complete 720-degree four-stroke cycle.
+    // The dyno brake command is exposed separately; it is a load, not engine torque.
+    double brakeNm() const { return shaftTorque; }
+    double powerKW() const { return shaftTorque * omega * 1e-3; }
+    double dynoBrakeNm() const { return brake; }
     double pMan() const { return pman; }
     double exhaustT() const { return exT; }
     double plate() const { return 0.0008 + 0.9992 * std::pow(thr, 2.5); }
@@ -97,6 +100,10 @@ private:
     double theta = 360, omega = 0, J = 0.08, Vp = 3e-3, pman = kPamb, thr = 0, idleInt = 0, brake = 0, brakeI = 0, exT = 500, exFuel = 0;
     double pkRun = 0, prevPh0 = 0, micR = 1, delay = 0, mPrev = 0, mThrPrev = 0, radLp = 0, radL2 = 0, radL3 = 0, aR = 1, aJ = 0, jetLp = 0, uS = 0, tickImp = 0;
     double idleRpmPrev = 0, idleRate = 0; bool idleRateValid = false;
+    // Cycle-integrated indicated work and modeled friction work for dyno output.
+    double cycleGasWork = 0.0, cycleFrictionWork = 0.0, shaftTorque = 0.0;
+    std::int64_t lastTorqueCycle = 0;
+    bool torqueCyclePrimed = false;
     std::vector<double> h, hist, delayBuf; Reso rb[2], rt; uint32_t rng = 2463534242u;
     double urand() { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng * (1.0 / 4294967296.0); }
     double nrand() { return (urand() + urand() + urand() + urand() - 2.0) * 1.732; }
@@ -215,6 +222,22 @@ private:
         // crank dynamics
         const double rp = rpm(), fmep = 0.5e5 + 0.9e5 * rp / 6000.0, Tf = omega > 0 ? fmep * Vd / (4 * kPi) : 0;
         const double Ts = ctl.starter ? (ctl.autoRevving ? 40.0 : 8.0) : 0.0, Tg = omega > 2 ? Wg / (omega * dt) : 0.0;
+
+        // A dyno's measured engine torque is cycle work divided by crank angle.
+        // Do not report the brake controller's commanded load as engine output.
+        cycleGasWork += Wg;
+        cycleFrictionWork += Tf * dth * kPi / 180.0;
+        const std::int64_t torqueCycle = static_cast<std::int64_t>(std::floor(theta / 720.0));
+        if (torqueCycle != lastTorqueCycle) {
+            if (torqueCyclePrimed)
+                shaftTorque = (cycleGasWork - cycleFrictionWork) / (4.0 * kPi);
+            else
+                torqueCyclePrimed = true; // discard the initial partial cycle
+            cycleGasWork = 0.0;
+            cycleFrictionWork = 0.0;
+            lastTorqueCycle = torqueCycle;
+        }
+
         omega = std::max(0.0, omega + dt * (Tg - Tf - brake + Ts) / J);
         exT += 2e-4 * (ex.pri[0].T0() - exT);
         // exhaust (sub-stepped to the CFL limit)
