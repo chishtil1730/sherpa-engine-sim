@@ -220,7 +220,10 @@ private:
                 pPort[i] = std::clamp(pPort[i] + kRair * kTamb / Vpt * (mRun[i] - mIn) * dt, 5e3, 3e5);
                 mInSum += mRun[i] - mIn;   // plenum sees runner flow (mInSum accumulates mIn below, so net = mRun)
             }
-            mdot[i] = mOut; Tc[i] = c.T; mInSum += mIn; dpdt += (c.p - p0) / dt; Wg += (c.p - kPamb) * (Vnew - Vold);
+            mdot[i] = mOut; Tc[i] = c.T; mInSum += mIn; dpdt += (c.p - p0) / dt;
+            // Trapezoidal p-V work reduces the first-order bias in indicated work,
+            // especially around the fast pressure rise during combustion.
+            Wg += (0.5 * (p0 + c.p) - kPamb) * (Vnew - Vold);
             pPeakCyl = std::max(pPeakCyl, c.p);
             if (i == 0) { ph0 = ph; if (ph < prevPh0) { pkLast = pkRun; pkRun = 0; } prevPh0 = ph; pkRun = std::max(pkRun, c.p); }
         }
