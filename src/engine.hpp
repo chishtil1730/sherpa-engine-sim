@@ -215,7 +215,7 @@ private:
             c.advance(dt, Vnew, mIn, kTamb, 1.0 / (1.0 + ctl.afr), mOut, pp.hCell0(), Qc);
             if (S.runnerL > 0) {   // runner: dm/dt = A/L (p_plenum - p_port) - loss ; port: dp/dt = RT/Vport (m_run - m_in)
                 const double Ar = 0.25 * kPi * S.D_run() * S.D_run(), Vpt = std::max(S.portCc * 1e-6, 1e-6);
-                const double rho0 = kPamb / (kRair * kTamb), dpLoss = 0.5 * mRun[i] * std::fabs(mRun[i]) / (rho0 * Ar * Ar);   // K~1 dynamic-head loss
+                const double rho0 = kPamb / (kRair * kTamb), dpLoss = 0.15 * mRun[i] * std::fabs(mRun[i]) / (rho0 * Ar * Ar);   // K~0.3 dynamic-head loss (bellmouth runner)
                 mRun[i] += dt * Ar / S.runnerL * (pman - pPort[i] - dpLoss);
                 pPort[i] = std::clamp(pPort[i] + kRair * kTamb / Vpt * (mRun[i] - mIn) * dt, 5e3, 3e5);
                 mInSum += mRun[i] - mIn;   // plenum sees runner flow (mInSum accumulates mIn below, so net = mRun)

@@ -210,7 +210,7 @@ static bool savePresetFile(const std::string& path, const phys::Structure& S, co
     if (!f) return false;
     f << std::setprecision(17);
     auto put = [&](const auto& v) { f << v << '\n'; };
-    put(2); put(S.offsets.size()); for (double v : S.offsets) put(v);
+    put(3); put(S.offsets.size()); for (double v : S.offsets) put(v);
     const auto& p = S.cyl;
     put(p.bore); put(p.stroke); put(p.rod); put(p.cr); put(p.nInt); put(p.nEx);
     put(p.intOpen); put(p.intDur); put(p.intLift); put(p.intDia);
@@ -224,6 +224,7 @@ static bool savePresetFile(const std::string& path, const phys::Structure& S, co
     put(C.holdRpm); put(C.idleRpm); put(C.packing); put(C.friction); put(C.hw);
     put(C.exhGain); put(C.jetGain); put(C.blockGain); put(C.intakeGain); put(C.tickGain); put(C.popGain); put(C.gain);
     put((int)C.autoRevving); put((int)autoDisplacement); put(targetDisplacementCc);
+    put(S.runnerL); put(S.runnerDia); put(S.portCc);
     f.close();
     std::error_code ec;
     if (f.fail()) { std::filesystem::remove(tmp, ec); return false; }
@@ -238,7 +239,7 @@ static bool loadPresetFile(const std::string& path, phys::Structure& S, phys::Co
     if (!f) return false;
     auto get = [&](auto& v) { return static_cast<bool>(f >> v); };
     int version = 0; size_t count = 0;
-    if (!get(version) || (version != 1 && version != 2) || !get(count) || count < 1 || count > 8) return false;
+    if (!get(version) || (version < 1 || version > 3) || !get(count) || count < 1 || count > 8) return false;
     phys::Structure ns; phys::Controls nc;
     ns.offsets.resize(count); for (double& v : ns.offsets) if (!get(v)) return false;
     auto& p = ns.cyl; int spring = 0, autoRev = 0;
@@ -261,6 +262,8 @@ static bool loadPresetFile(const std::string& path, phys::Structure& S, phys::Co
     int autoDisp = 0;
     double targetCc = 0.0;
     if (version >= 2 && (!get(autoDisp) || !get(targetCc))) return false;
+    if (version >= 3 && (!get(ns.runnerL) || !get(ns.runnerDia) || !get(ns.portCc))) return false;
+    if (ns.runnerL > 1.0 || ns.runnerDia < 0 || ns.portCc < 1.0) return false;
     nc.autoRevving = autoRev != 0; nc.starter = false;
     if (ns.os < 1 || ns.os > 4 || ns.cell < 0.005 || ns.cell > 0.1 ||
         p.bore <= 0 || p.stroke <= 0 || p.rod <= 0 || p.cr <= 1 ||
@@ -489,6 +492,7 @@ int main() {
             SD("Compression ratio", &cy.cr, 6, 16, "%.1f", true); SD("Flywheel inertia [kg m2]", &S.inertia, 0.01, 0.5, "%.3f", true);
             ImGui::Text("Displacement %.1f cc", e.displacement() * 1e6);
             SD("Plenum [L]", &S.plenumL, 0.2, 20, "%.1f", true); SD("Throttle body dia [mm]", &S.thrDia, 0.02, 0.09, "%.0f", true, 1e3);
+            SD("Intake runner length [mm] (0=off)", &S.runnerL, 0.0, 0.6, "%.0f", true, 1e3); SD("Runner dia [mm] (0=auto)", &S.runnerDia, 0.0, 0.08, "%.0f", true, 1e3); SD("Port volume [cc]", &S.portCc, 20, 1500, "%.0f", true);
         }
         if (ImGui::CollapsingHeader("Exhaust (0 = auto)")) {
             SD("Primary dia [mm]", &S.priDia, 0.02, 0.07, "%.0f", true, 1e3); SD("Primary length [mm]", &S.priL, 0.1, 1.2, "%.0f", true, 1e3);
