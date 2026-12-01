@@ -12,7 +12,9 @@ struct Structure {
     CylinderParams cyl{0.080, 0.0686, 0.1155, 11.5};
     double thrDia = 0.045, plenumL = 3.0, inertia = 0.08, micDistance = 1.0;
     double priDia = 0.040, priL = 0.45, colDia = 0, colL = 0.2, coneL = 0.1, chamDia = 0, chamL = 0.3, tailDia = 0, tailL = 0.4;   // 0 = auto
+    double runnerL = 0.10, runnerDia = 0, portCc = 300;   // intake runner (lumped inertance + port volume); runnerL<=0 = direct plenum feed. dia 0 = auto
     int os = 2; double cell = 0.02;
+    double D_run() const { return runnerDia > 0 ? runnerDia : 0.58 * cyl.bore; }
     double D_col() const { return colDia > 0 ? colDia : priDia * std::sqrt((double)offsets.size()) * 0.8; }
     double D_cham() const { return chamDia > 0 ? chamDia : 2.5 * D_col(); }
     double D_tail() const { return tailDia > 0 ? tailDia : 0.9 * D_col(); }
@@ -36,7 +38,7 @@ public:
         ex((int)s.offsets.size(), {{0, s.priDia}, {s.priL, s.priDia}}, colProf(s), s.cell, s.D_tail()), delayBuf(8192, 0.0) {
         n = (int)S.offsets.size();
         for (int i = 0; i < n; ++i) cyl.emplace_back(cp);
-        st.assign(n, CS()); mdot.assign(n, 0.0); Tc.assign(n, 500.0);
+        st.assign(n, CS()); mdot.assign(n, 0.0); mRun.assign(n, 0.0); pPort.assign(n, kPamb); Tc.assign(n, 500.0);
         tV.assign(kF, 0); tP.assign(kF, 1); tTh.assign(kF, 0); tMic.assign(kA, 0);
         theta = 360.0; omega = 20.0; J = S.inertia; Vp = S.plenumL * 1e-3; micR = std::clamp(S.micDistance, 0.1, 20.0); delay = micR / 343.0 * fs;
         taps = 48 * S.os + 1; h.resize(taps); hist.assign(taps, 0.0); double sum = 0; const double fc = 0.45 / S.os;
@@ -95,7 +97,7 @@ private:
         double ang = 0, mfTot = 0, xPrev = 0, mul = 1;
         ValveState intakeValve, exhaustValve;
     };
-    Structure S; double fs, fo; std::vector<Cylinder> cyl; Exhaust ex; std::vector<CS> st; std::vector<double> mdot, Tc;
+    Structure S; double fs, fo; std::vector<Cylinder> cyl; Exhaust ex; std::vector<CS> st; std::vector<double> mdot, Tc, mRun, pPort;
     int n = 0, taps = 0; size_t hw = 0, wr = 0;
     double theta = 360, omega = 0, J = 0.08, Vp = 3e-3, pman = kPamb, thr = 0, idleInt = 0, brake = 0, brakeI = 0, exT = 500, exFuel = 0;
     double pkRun = 0, prevPh0 = 0, micR = 1, delay = 0, mPrev = 0, mThrPrev = 0, radLp = 0, radL2 = 0, radL3 = 0, aR = 1, aJ = 0, jetLp = 0, uS = 0, tickImp = 0;
@@ -201,7 +203,8 @@ private:
             Pipe& pp = ex.pri[i];
             const double gc = c.gamma(), Rc = c.R(), lim = 0.3 * c.m / dt;
             double mIn = 0, mOut = 0;
-            if (ein) mIn = std::clamp(signedFlow(Ain, pman, kTamb, 1.4, kRair, c.p, c.T, gc, Rc), -lim, lim);
+            const double pFeed = S.runnerL > 0 ? pPort[i] : pman;
+            if (ein) mIn = std::clamp(signedFlow(Ain, pFeed, kTamb, 1.4, kRair, c.p, c.T, gc, Rc), -lim, lim);
             if (eex) mOut = std::clamp(signedFlow(Aex, c.p, c.T, gc, Rc, pp.p0(), pp.T0(), pp.g, pp.R), -lim, lim);
             double Qc = 0;
             if (s.burning) {
@@ -210,6 +213,13 @@ private:
             }
             c.sp = 2.0 * P.stroke * rpm() / 60.0; const double p0 = c.p;
             c.advance(dt, Vnew, mIn, kTamb, 1.0 / (1.0 + ctl.afr), mOut, pp.hCell0(), Qc);
+            if (S.runnerL > 0) {   // runner: dm/dt = A/L (p_plenum - p_port) - loss ; port: dp/dt = RT/Vport (m_run - m_in)
+                const double Ar = 0.25 * kPi * S.D_run() * S.D_run(), Vpt = std::max(S.portCc * 1e-6, 1e-6);
+                const double rho0 = kPamb / (kRair * kTamb), dpLoss = 0.5 * mRun[i] * std::fabs(mRun[i]) / (rho0 * Ar * Ar);   // K~1 dynamic-head loss
+                mRun[i] += dt * Ar / S.runnerL * (pman - pPort[i] - dpLoss);
+                pPort[i] = std::clamp(pPort[i] + kRair * kTamb / Vpt * (mRun[i] - mIn) * dt, 5e3, 3e5);
+                mInSum += mRun[i] - mIn;   // plenum sees runner flow (mInSum accumulates mIn below, so net = mRun)
+            }
             mdot[i] = mOut; Tc[i] = c.T; mInSum += mIn; dpdt += (c.p - p0) / dt; Wg += (c.p - kPamb) * (Vnew - Vold);
             pPeakCyl = std::max(pPeakCyl, c.p);
             if (i == 0) { ph0 = ph; if (ph < prevPh0) { pkLast = pkRun; pkRun = 0; } prevPh0 = ph; pkRun = std::max(pkRun, c.p); }
@@ -220,7 +230,8 @@ private:
         const double mThr = signedFlow(Athr, kPamb, kTamb, 1.4, kRair, pman, kTamb, 1.4, kRair);
         pman = std::clamp(pman + kRair * kTamb / Vp * (mThr - mInSum) * dt, 5e3, 3e5);
         // crank dynamics
-        const double rp = rpm(), fmep = 0.5e5 + 0.9e5 * rp / 6000.0, Tf = omega > 0 ? fmep * Vd / (4 * kPi) : 0;
+        const double rp = rpm(), spd = 2.0 * cp.stroke * rp / 60.0, fmep = 0.5e5 + 0.9e5 * spd / 13.72,   // friction scales with mean piston speed (13.72 m/s = old 6000 rpm @ 68.6 mm), not rpm: short-stroke high-revvers no longer over-penalised
+               Tf = omega > 0 ? fmep * Vd / (4 * kPi) : 0;
         const double Ts = ctl.starter ? (ctl.autoRevving ? 40.0 : 8.0) : 0.0, Tg = omega > 2 ? Wg / (omega * dt) : 0.0;
 
         // A dyno's measured engine torque is cycle work divided by crank angle.
