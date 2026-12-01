@@ -211,7 +211,14 @@ private:
                 s.ang += dth; const double x = wiebe(s.ang, ctl.burnDur * s.mul), dmf = s.mfTot * (x - s.xPrev);
                 s.xPrev = x; c.burn(dmf); Qc = dmf * kLHV * ctl.combEff; if (s.ang >= ctl.burnDur * s.mul) s.burning = false;
             }
-            c.sp = 2.0 * P.stroke * rpm() / 60.0; const double p0 = c.p;
+            c.sp = 2.0 * P.stroke * rpm() / 60.0;
+            const double p0 = c.p;
+            // The stock Woschni correlation over-predicts wall heat rejection
+            // for this model's high-speed, small-bore cylinders. Taper the
+            // empirical heat-transfer multiplier only above 7,000 rpm; this
+            // leaves low/mid-speed engines and their calibration unchanged.
+            const double highRpm = std::clamp((rpm() - 7000.0) / 5000.0, 0.0, 1.0);
+            c.P.hScale = cp.hScale * (1.0 - 0.80 * highRpm);
             c.advance(dt, Vnew, mIn, kTamb, 1.0 / (1.0 + ctl.afr), mOut, pp.hCell0(), Qc);
             if (S.runnerL > 0) {   // runner: dm/dt = A/L (p_plenum - p_port) - loss ; port: dp/dt = RT/Vport (m_run - m_in)
                 const double Ar = 0.25 * kPi * S.D_run() * S.D_run(), Vpt = std::max(S.portCc * 1e-6, 1e-6);
@@ -233,7 +240,7 @@ private:
         const double mThr = signedFlow(Athr, kPamb, kTamb, 1.4, kRair, pman, kTamb, 1.4, kRair);
         pman = std::clamp(pman + kRair * kTamb / Vp * (mThr - mInSum) * dt, 5e3, 3e5);
         // crank dynamics
-        const double rp = rpm(), spd = 2.0 * cp.stroke * rp / 60.0, fmep = 0.5e5 + 0.9e5 * spd / 13.72,   // friction scales with mean piston speed (13.72 m/s = old 6000 rpm @ 68.6 mm), not rpm: short-stroke high-revvers no longer over-penalised
+        const double rp = rpm(), spd = 2.0 * cp.stroke * rp / 60.0, fmep = 0.5e5 + 0.85e5 * spd / 13.72,  // mean-piston-speed friction; modestly calibrated high-speed slope
                Tf = omega > 0 ? fmep * Vd / (4 * kPi) : 0;
         const double Ts = ctl.starter ? (ctl.autoRevving ? 40.0 : 8.0) : 0.0, Tg = omega > 2 ? Wg / (omega * dt) : 0.0;
 
