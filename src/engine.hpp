@@ -65,9 +65,7 @@ public:
     // Engine output torque, averaged over a complete 720-degree four-stroke cycle.
     // The dyno brake command is exposed separately; it is a load, not engine torque.
     double brakeNm() const { return shaftTorque; }
-    double powerKW() const { return shaftTorque * shaftOmega * 1e-3; }
-    double shaftRpm() const { return shaftSpeedRpm; }
-    std::uint64_t shaftSampleId() const { return shaftSampleSerial; }
+    double powerKW() const { return shaftTorque * omega * 1e-3; }
     double dynoBrakeNm() const { return brake; }
     double pMan() const { return pman; }
     double exhaustT() const { return exT; }
@@ -104,8 +102,6 @@ private:
     double idleRpmPrev = 0, idleRate = 0; bool idleRateValid = false;
     // Cycle-integrated indicated work and modeled friction work for dyno output.
     double cycleGasWork = 0.0, cycleFrictionWork = 0.0, shaftTorque = 0.0;
-    double shaftOmega = 0.0, shaftSpeedRpm = 0.0;
-    std::uint64_t shaftSampleSerial = 0;
     std::int64_t lastTorqueCycle = 0;
     bool torqueCyclePrimed = false;
     std::vector<double> h, hist, delayBuf; Reso rb[2], rt; uint32_t rng = 2463534242u;
@@ -233,15 +229,10 @@ private:
         cycleFrictionWork += Tf * dth * kPi / 180.0;
         const std::int64_t torqueCycle = static_cast<std::int64_t>(std::floor(theta / 720.0));
         if (torqueCycle != lastTorqueCycle) {
-            if (torqueCyclePrimed) {
+            if (torqueCyclePrimed)
                 shaftTorque = (cycleGasWork - cycleFrictionWork) / (4.0 * kPi);
-                // Keep torque, speed and power tied to the same completed 720-degree cycle.
-                shaftOmega = omega;
-                shaftSpeedRpm = shaftOmega * 30.0 / kPi;
-                ++shaftSampleSerial;
-            } else {
+            else
                 torqueCyclePrimed = true; // discard the initial partial cycle
-            }
             cycleGasWork = 0.0;
             cycleFrictionWork = 0.0;
             lastTorqueCycle = torqueCycle;
