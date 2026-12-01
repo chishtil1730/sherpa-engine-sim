@@ -204,13 +204,14 @@ static void dynoPlot(const std::vector<float>& rpm, const std::vector<float>& to
 }
 
 static bool savePresetFile(const std::string& path, const phys::Structure& S, const phys::Controls& C,
-                           bool autoDisplacement, double targetDisplacementCc) {
+                           bool autoDisplacement, double targetDisplacementCc,
+                           int tuningMode, int characterProfile) {
     const std::string tmp = path + ".tmp";   // write to temp, then rename: a failed save never corrupts an existing preset
     std::ofstream f(tmp);
     if (!f) return false;
     f << std::setprecision(17);
     auto put = [&](const auto& v) { f << v << '\n'; };
-    put(2); put(S.offsets.size()); for (double v : S.offsets) put(v);
+    put(3); put(S.offsets.size()); for (double v : S.offsets) put(v);
     const auto& p = S.cyl;
     put(p.bore); put(p.stroke); put(p.rod); put(p.cr); put(p.nInt); put(p.nEx);
     put(p.intOpen); put(p.intDur); put(p.intLift); put(p.intDia);
@@ -224,6 +225,7 @@ static bool savePresetFile(const std::string& path, const phys::Structure& S, co
     put(C.holdRpm); put(C.idleRpm); put(C.packing); put(C.friction); put(C.hw);
     put(C.exhGain); put(C.jetGain); put(C.blockGain); put(C.intakeGain); put(C.tickGain); put(C.popGain); put(C.gain);
     put((int)C.autoRevving); put((int)autoDisplacement); put(targetDisplacementCc);
+    put(tuningMode); put(characterProfile);
     f.close();
     std::error_code ec;
     if (f.fail()) { std::filesystem::remove(tmp, ec); return false; }
@@ -233,12 +235,13 @@ static bool savePresetFile(const std::string& path, const phys::Structure& S, co
 }
 
 static bool loadPresetFile(const std::string& path, phys::Structure& S, phys::Controls& C,
-                           bool& autoDisplacement, double& targetDisplacementCc) {
+                           bool& autoDisplacement, double& targetDisplacementCc,
+                           int& tuningMode, int& characterProfile) {
     std::ifstream f(path);
     if (!f) return false;
     auto get = [&](auto& v) { return static_cast<bool>(f >> v); };
     int version = 0; size_t count = 0;
-    if (!get(version) || (version != 1 && version != 2) || !get(count) || count < 1 || count > 8) return false;
+    if (!get(version) || (version < 1 || version > 3) || !get(count) || count < 1 || count > 8) return false;
     phys::Structure ns; phys::Controls nc;
     ns.offsets.resize(count); for (double& v : ns.offsets) if (!get(v)) return false;
     auto& p = ns.cyl; int spring = 0, autoRev = 0;
@@ -261,6 +264,9 @@ static bool loadPresetFile(const std::string& path, phys::Structure& S, phys::Co
     int autoDisp = 0;
     double targetCc = 0.0;
     if (version >= 2 && (!get(autoDisp) || !get(targetCc))) return false;
+    int newTuningMode = tuningMode, newCharacterProfile = characterProfile;
+    if (version >= 3 && (!get(newTuningMode) || !get(newCharacterProfile))) return false;
+    if (newTuningMode < 0 || newTuningMode > 1 || newCharacterProfile < 0 || newCharacterProfile > 3) return false;
     nc.autoRevving = autoRev != 0; nc.starter = false;
     if (ns.os < 1 || ns.os > 4 || ns.cell < 0.005 || ns.cell > 0.1 ||
         p.bore <= 0 || p.stroke <= 0 || p.rod <= 0 || p.cr <= 1 ||
@@ -273,7 +279,41 @@ static bool loadPresetFile(const std::string& path, phys::Structure& S, phys::Co
         autoDisp = autoDisp != 0;
     }
     S = std::move(ns); C = nc; autoDisplacement = autoDisp; targetDisplacementCc = targetCc;
+    tuningMode = newTuningMode; characterProfile = newCharacterProfile;
     return true;
+}
+
+// Beginner-mode character presets configure only parameters already represented
+// by the physical model. They are starting points, not measured factory maps.
+// No final torque/power multiplier or synthetic curve shaping is used.
+static void applyCharacterProfile(int profile, phys::Structure& S, phys::Controls& C) {
+    if (profile == 3) return; // Custom/current setup: deliberately leave all values untouched.
+    auto& v = S.cyl;
+    if (profile == 0) { // Low-end: smaller/longer exhaust primaries and reduced valve overlap.
+        S.plenumL = 5.0; S.thrDia = 0.032;
+        S.priDia = 0.034; S.priL = 0.90;
+        S.colDia = 0.046; S.colL = 0.16; S.coneL = 0.20;
+        S.chamDia = 0.105; S.chamL = 0.40; S.tailDia = 0.032; S.tailL = 0.18;
+        v.intOpen = 355; v.intDur = 230; v.intLift = 0.0085; v.intDia = 0.029;
+        v.exOpen = 135; v.exDur = 235; v.exLift = 0.0080; v.exDia = 0.025;
+        C.sparkBTDC = 22; C.afr = 13.2; C.burnDur = 68; C.wiebeM = 2.0; C.combEff = 0.90;
+    } else if (profile == 1) { // Balanced: conservative 648-cc twin baseline.
+        S.plenumL = 4.5; S.thrDia = 0.034;
+        S.priDia = 0.035; S.priL = 0.780;
+        S.colDia = 0.045; S.colL = 0.150; S.coneL = 0.180;
+        S.chamDia = 0.100; S.chamL = 0.420; S.tailDia = 0.032; S.tailL = 0.180;
+        v.intOpen = 345; v.intDur = 250; v.intLift = 0.0090; v.intDia = 0.030;
+        v.exOpen = 130; v.exDur = 250; v.exLift = 0.0085; v.exDia = 0.026;
+        C.sparkBTDC = 24; C.afr = 13.0; C.burnDur = 65; C.wiebeM = 2.0; C.combEff = 0.90;
+    } else if (profile == 2) { // High-revving: greater valve area/duration and less restrictive path.
+        S.plenumL = 3.8; S.thrDia = 0.038;
+        S.priDia = 0.038; S.priL = 0.550;
+        S.colDia = 0.050; S.colL = 0.150; S.coneL = 0.160;
+        S.chamDia = 0.110; S.chamL = 0.380; S.tailDia = 0.034; S.tailL = 0.180;
+        v.intOpen = 335; v.intDur = 275; v.intLift = 0.0105; v.intDia = 0.032;
+        v.exOpen = 115; v.exDur = 275; v.exLift = 0.0095; v.exDia = 0.028;
+        C.sparkBTDC = 26; C.afr = 12.8; C.burnDur = 60; C.wiebeM = 2.0; C.combEff = 0.90;
+    }
 }
 
 static std::string sanitizePresetName(const char* name) {
@@ -300,6 +340,8 @@ static std::vector<std::string> listPresets() {
 int main() {
     Structure S; bool dirty = false, autoStart = false, ignitionOn = false, pendingLoad = false;
     bool autoDisplacement = false;
+    int tuningMode = 0;       // 0 = Beginner character presets, 1 = Advanced manual controls
+    int characterProfile = 1; // Balanced is the non-destructive default selection
     double targetDisplacementCc = (double)S.offsets.size() * (0.25 * 3.14159265358979323846 * S.cyl.bore * S.cyl.bore * S.cyl.stroke) * 1e6;
     bool pendingSave = false, pendingDelete = false;
     bool manualStarterWasHeld = false;
@@ -453,6 +495,34 @@ int main() {
             SD("Mic distance [m]", &S.micDistance, 0.1, 10, "%.2f");
             if (S.micDistance != oldMicDistance) e.setMic(S.micDistance);
         }
+        if (ImGui::CollapsingHeader("Engine tuning", ImGuiTreeNodeFlags_DefaultOpen)) {
+            const char* modes[] = { "Beginner", "Advanced" };
+            ImGui::SetNextItemWidth(180.0f);
+            ImGui::Combo("Tuning mode", &tuningMode, modes, 2);
+            if (tuningMode == 0) {
+                const char* profiles[] = { "Low-end torque", "Balanced", "High-revving", "Custom / current setup" };
+                ImGui::SetNextItemWidth(220.0f);
+                ImGui::Combo("Engine character", &characterProfile, profiles, 4);
+                const char* descriptions[] = {
+                    "Prioritizes low/mid-speed response using conservative valve timing and a longer, narrower exhaust baseline.",
+                    "A general-purpose starting point with moderate valve timing and intake/exhaust sizing.",
+                    "Prioritizes higher-speed breathing with more valve duration/area and a less restrictive intake/exhaust baseline.",
+                    "Leaves all current settings unchanged. Switch to Advanced to edit individual physical parameters."
+                };
+                ImGui::TextWrapped("%s", descriptions[std::clamp(characterProfile, 0, 3)]);
+                ImGui::TextDisabled("Profiles are starting configurations, not guaranteed torque curves or factory ECU maps.");
+                ImGui::BeginDisabled(characterProfile == 3);
+                if (ImGui::Button("Apply engine character")) {
+                    applyCharacterProfile(characterProfile, S, c);
+                    dirty = true; // Rebuilds geometry-dependent intake/exhaust components.
+                    std::fill(dynoValid.begin(), dynoValid.end(), 0);
+                }
+                ImGui::EndDisabled();
+            } else {
+                ImGui::TextWrapped("Advanced mode exposes the model's existing physical controls below. Changes affect the simulated hardware; no artificial torque-curve multiplier is applied.");
+                ImGui::TextDisabled("This model currently uses fixed scalar AFR and spark settings, not RPM-indexed ECU maps.");
+            }
+        }
         if (ImGui::CollapsingHeader("Layout / geometry (rebuilds on release)", ImGuiTreeNodeFlags_DefaultOpen)) {
             const char* names[] = {"Single", "Twin 270", "Twin 360", "V-twin 90", "Triple 240", "Inline-4", "Custom"};
             if (ImGui::Combo("Firing layout", &preset, names, 7)) {
@@ -490,7 +560,7 @@ int main() {
             ImGui::Text("Displacement %.1f cc", e.displacement() * 1e6);
             SD("Plenum [L]", &S.plenumL, 0.2, 20, "%.1f", true); SD("Throttle body dia [mm]", &S.thrDia, 0.02, 0.09, "%.0f", true, 1e3);
         }
-        if (ImGui::CollapsingHeader("Exhaust (0 = auto)")) {
+        if (tuningMode == 1 && ImGui::CollapsingHeader("Exhaust (0 = auto)")) {
             SD("Primary dia [mm]", &S.priDia, 0.02, 0.07, "%.0f", true, 1e3); SD("Primary length [mm]", &S.priL, 0.1, 1.2, "%.0f", true, 1e3);
             SD("Collector dia [mm]", &S.colDia, 0, 0.1, "%.0f", true, 1e3); SD("Collector length [mm]", &S.colL, 0.05, 0.8, "%.0f", true, 1e3);
             SD("Cone length [mm]", &S.coneL, 0.03, 0.4, "%.0f", true, 1e3); SD("Chamber dia [mm]", &S.chamDia, 0, 0.2, "%.0f", true, 1e3);
@@ -498,7 +568,7 @@ int main() {
             SD("Tail length [mm]", &S.tailL, 0.05, 1.2, "%.0f", true, 1e3);
             SD("Packing damping [1/s]", &c.packing, 0, 600, "%.0f"); SD("Pipe friction", &c.friction, 0, 0.15); SD("Wall heat loss [W/m2K]", &c.hw, 0, 300, "%.0f");
         }
-        if (ImGui::CollapsingHeader("Valves & heat loss")) {
+        if (tuningMode == 1 && ImGui::CollapsingHeader("Valves & heat loss")) {
             const char* valveModes[] = {"Kinematic (ideal cam)", "Spring-return (mass / spring)"};
             int valveMode = cy.springValveMode ? 1 : 0;
             if (ImGui::Combo("Valve actuation", &valveMode, valveModes, 2)) cy.springValveMode = valveMode == 1;
@@ -514,7 +584,7 @@ int main() {
             SD("Exhaust open [deg]", &cy.exOpen, 90, 170, "%.0f"); SD("Exhaust duration", &cy.exDur, 180, 320, "%.0f"); SD("Exhaust lift [mm]", &cy.exLift, 0.004, 0.016, "%.1f", false, 1e3); SD("Exhaust valve dia [mm]", &cy.exDia, 0.015, 0.05, "%.1f", false, 1e3);
             SD("Discharge coeff", &cy.cd, 0.4, 0.9, "%.2f"); SD("Heat loss scale", &cy.hScale, 0.2, 6, "%.2f");
         }
-        if (ImGui::CollapsingHeader("Combustion")) {
+        if (tuningMode == 1 && ImGui::CollapsingHeader("Combustion")) {
             SD("Spark advance [deg BTDC]", &c.sparkBTDC, 0, 50, "%.0f"); SD("AFR", &c.afr, 10, 18, "%.1f"); SD("Burn duration [deg]", &c.burnDur, 20, 120, "%.0f");
             SD("Wiebe shape", &c.wiebeM, 0.5, 4, "%.1f"); SD("Combustion efficiency", &c.combEff, 0.5, 1, "%.2f");
         }
@@ -560,7 +630,7 @@ int main() {
             }
             if (pendingSave) {
                 pendingSave = false;
-                if (savePresetFile(presetPath(presetName), S, c, autoDisplacement, targetDisplacementCc)) { setMsg(true, "Saved " + cur); refreshPresets(); }
+                if (savePresetFile(presetPath(presetName), S, c, autoDisplacement, targetDisplacementCc, tuningMode, characterProfile)) { setMsg(true, "Saved " + cur); refreshPresets(); }
                 else setMsg(false, "Could not save " + cur);
             }
             if (pendingDelete) {
@@ -680,7 +750,7 @@ int main() {
             pendingLoad = false;
             Structure loadedS; Controls loadedC;
             const std::string path = presetPath(presetName);
-            if (loadPresetFile(path, loadedS, loadedC, autoDisplacement, targetDisplacementCc)) {
+            if (loadPresetFile(path, loadedS, loadedC, autoDisplacement, targetDisplacementCc, tuningMode, characterProfile)) {
                 S = std::move(loadedS);
                 auto n = std::make_unique<Engine>(FS, S);
                 n->ctl = loadedC; n->ctl.ignitionOn = false; n->ctl.starter = false;
