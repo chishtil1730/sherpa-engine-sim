@@ -425,6 +425,13 @@ int main() {
     double dynoOriginalHoldRpm = 0.0;
     int dynoPowerUnit = 0; // 0=kW, 1=hp, 2=bhp; display-only conversion
     std::vector<std::complex<double>> fa(4096);
+    // Keep the GUI throttle/clutch settings separate from momentary keyboard overrides.
+    // This lets Space/Shift act as hold-to-control inputs without changing the saved GUI values.
+    double guiThrottleValue = 0.7;
+    double guiClutchValue = 1.0;
+    bool previousSpaceHeld = false;
+    bool previousShiftHeld = false;
+
     while (!glfwWindowShouldClose(win)) {
         glfwPollEvents(); ImGui_ImplOpenGL3_NewFrame(); ImGui_ImplGlfw_NewFrame(); ImGui::NewFrame();
         Engine& e = *eng;
@@ -432,12 +439,16 @@ int main() {
         // applied under mtx near the end of the frame, never partially edited fields.
         Controls c;
         { std::lock_guard<std::mutex> lk(mtx); c = e.ctl; }
+        // When a key is not being held, follow external changes (preset loads, etc.).
+        if (!previousSpaceHeld) guiThrottleValue = c.throttle;
+        if (!previousShiftHeld) guiClutchValue = c.clutch;
         CylinderParams& cy = S.cyl;
         ImGui::SetNextWindowPos({0, 0}); ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
         ImGui::Begin("main", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
         ImGui::BeginChild("controls", {430, 0}, ImGuiChildFlags_Borders);
         if (ImGui::CollapsingHeader("Driver", ImGuiTreeNodeFlags_DefaultOpen)) {
-            SD("Throttle", &c.throttle, 0, 1);
+            SD("Throttle", &guiThrottleValue, 0, 1);
+            ImGui::TextDisabled("Keyboard: hold SPACE = throttle | hold SHIFT = clutch | UP/DOWN = gear");
             if (!dynoRunActive) SD("Hold RPM (dyno, 0=free)", &c.holdRpm, 0, 14000, "%.0f");
             else ImGui::TextDisabled("Hold RPM: dyno sweep control");
             SD("Idle RPM", &c.idleRpm, 500, 3000, "%.0f");
@@ -445,26 +456,39 @@ int main() {
             ImGui::Checkbox("Enable transmission / vehicle dynamics", &c.powertrainEnabled);
             if (c.powertrainEnabled) {
                 const char* transModes[] = {"Manual", "Automatic"}; int transMode = c.automaticTransmission ? 1 : 0;
-                if (ImGui::Combo("Transmission mode", &transMode, transModes, 2)) c.automaticTransmission = transMode == 1;
+                if (ImGui::Combo("Transmission mode", &transMode, transModes, 2)) {
+                    const bool switchingToAutomatic = (transMode == 1 && !c.automaticTransmission);
+                    c.automaticTransmission = transMode == 1;
+                    if (switchingToAutomatic) {
+                        // Automatic mode always takes control from neutral; it will
+                        // select first gear only when throttle is requested.
+                        c.gear = 0;
+                        c.clutch = 1.0;
+                    }
+                }
                 const int gearCountUI = (int)S.gearRatios.size();
                 auto positionOfGear = [&](int gear) { return S.firstGearNeutralPattern ? (gear == 0 ? 1 : gear == 1 ? 0 : gear) : gear; };
                 auto gearAtPosition = [&](int pos) { return S.firstGearNeutralPattern ? (pos == 0 ? 1 : pos == 1 ? 0 : pos) : pos; };
                 auto shiftManual = [&](int direction) {
                     if (c.automaticTransmission || c.clutch < 0.80) return;
+                    const int oldGear = c.gear;
                     int pos = positionOfGear(std::clamp(c.gear, 0, gearCountUI));
                     pos = std::clamp(pos + direction, 0, gearCountUI);
                     c.gear = gearAtPosition(pos);
+                    if (oldGear == 0 && c.gear != 0) guiClutchValue = 0.0;
+                    else if (c.gear == 0) guiClutchValue = 1.0;
+                    c.clutch = (c.gear == 0) ? 1.0 : guiClutchValue;
                 };
                 ImGui::Text("Gear: %s", c.gear == 0 ? "N" : std::to_string(c.gear).c_str());
                 ImGui::SameLine(); ImGui::TextDisabled("(pull clutch to shift)");
-                if (ImGui::Button("N")) { if (!c.automaticTransmission && c.clutch >= 0.80) c.gear = 0; }
+                if (ImGui::Button("N")) {
+                    if (!c.automaticTransmission && c.clutch >= 0.80) {
+                        c.gear = 0; guiClutchValue = 1.0; c.clutch = 1.0;
+                    }
+                }
                 ImGui::SameLine(); if (ImGui::Button("- Gear")) shiftManual(-1);
                 ImGui::SameLine(); if (ImGui::Button("+ Gear")) shiftManual(1);
-                if (!c.automaticTransmission) SD("Clutch lever (1=pulled / disengaged)", &c.clutch, 0, 1, "%.2f");
-                if (!c.automaticTransmission && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !ImGui::GetIO().WantCaptureKeyboard) {
-                    if (ImGui::IsKeyPressed(ImGuiKey_UpArrow, false)) shiftManual(1);
-                    if (ImGui::IsKeyPressed(ImGuiKey_DownArrow, false)) shiftManual(-1);
-                }
+                if (!c.automaticTransmission) SD("Clutch lever (1=pulled / disengaged)", &guiClutchValue, 0, 1, "%.2f");
                 SD("Physical RPM limit", &c.rpmLimit, 3000, 20000, "%.0f");
                 SD("RPM warning", &c.rpmWarning, 2000, 20000, "%.0f");
                 SD("RPM recovery", &c.rpmRecovery, 2000, 20000, "%.0f");
@@ -664,6 +688,45 @@ int main() {
             if (ImGui::GetTime() - presetMsgT < 6.0) ImGui::TextColored(presetMsgOk ? ImVec4(0.4f, 1, 0.4f, 1) : ImVec4(1, 0.3f, 0.3f, 1), "%s", presetMsg.c_str());
             else ImGui::TextDisabled("presets/<name>.phys | double-click a preset to load");
         }
+
+        // Keyboard driving controls. They supplement (do not replace) the GUI controls:
+        // hold Shift = clutch disengaged, Up/Down = shift, hold Space = full throttle.
+        // Keep driving keys active while the simulator window is focused, including
+        // while a GUI slider is under the mouse. Text-entry widgets still retain
+        // keyboard ownership so typing into them is not interpreted as driving.
+        const bool keyboardFocus = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) &&
+                                   !ImGui::GetIO().WantTextInput;
+        const bool shiftHeld = keyboardFocus && (ImGui::IsKeyDown(ImGuiKey_LeftShift) || ImGui::IsKeyDown(ImGuiKey_RightShift));
+        const bool spaceHeld = keyboardFocus && ImGui::IsKeyDown(ImGuiKey_Space);
+        c.throttle = spaceHeld ? 1.0 : guiThrottleValue;
+        if (c.powertrainEnabled && !c.automaticTransmission) {
+            c.clutch = (c.gear == 0) ? 1.0 : (shiftHeld ? 1.0 : guiClutchValue);
+            const int gearCountUI = (int)S.gearRatios.size();
+            auto positionOfGear = [&](int gear) { return S.firstGearNeutralPattern ? (gear == 0 ? 1 : gear == 1 ? 0 : gear) : gear; };
+            auto gearAtPosition = [&](int pos) { return S.firstGearNeutralPattern ? (pos == 0 ? 1 : pos == 1 ? 0 : pos) : pos; };
+            auto shiftManual = [&](int direction) {
+                // Sequential gearbox can be shifted clutchlessly; the engine/wheel
+                // speed mismatch is handled by the existing drivetrain slip model.
+                const int oldGear = c.gear;
+                int pos = positionOfGear(std::clamp(c.gear, 0, gearCountUI));
+                pos = std::clamp(pos + direction, 0, gearCountUI);
+                c.gear = gearAtPosition(pos);
+                // Neutral automatically holds the clutch disengaged. Selecting a
+                // forward gear returns clutch control to the GUI/Shift key instead
+                // of carrying the neutral value (1.0) into the selected gear.
+                if (oldGear == 0 && c.gear != 0) guiClutchValue = 0.0;
+                else if (c.gear == 0) guiClutchValue = 1.0;
+            };
+            if (keyboardFocus) {
+                if (ImGui::IsKeyPressed(ImGuiKey_UpArrow, false)) shiftManual(1);
+                if (ImGui::IsKeyPressed(ImGuiKey_DownArrow, false)) shiftManual(-1);
+            }
+        } else {
+            c.clutch = guiClutchValue;
+        }
+        previousSpaceHeld = spaceHeld;
+        previousShiftHeld = shiftHeld;
+
         ImGui::EndChild(); ImGui::SameLine();
         // live parameter copy (valves/heat) into the running engine
         {

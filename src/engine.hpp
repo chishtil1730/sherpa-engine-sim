@@ -37,6 +37,29 @@ struct Controls {
     double packing = 150, friction = 0.03, hw = 80;
     double exhGain = 1, jetGain = 1, blockGain = 1, intakeGain = 1, tickGain = 1, popGain = 1, gain = 0.02;
 };
+// Deterministic automatic gearbox decision helper, shared by simulation and tests.
+inline int automaticGearStep(int gear, int gearCount, double throttle, double rpm,
+                             double idleRpm, double shiftUpRpm, double shiftDownRpm,
+                             double dt, double& shiftTimer) {
+    shiftTimer = std::max(0.0, shiftTimer - dt);
+    if (gear <= 0) {
+        if (throttle > 0.05 && gearCount > 0) { shiftTimer = 0.35; return 1; }
+        return 0;
+    }
+    if (shiftTimer > 0.0) return gear;
+    if (throttle > 0.05 && rpm >= shiftUpRpm && gear < gearCount) {
+        shiftTimer = 0.35;
+        return gear + 1;
+    }
+    if (rpm <= shiftDownRpm) {
+        if (gear > 1) { shiftTimer = 0.35; return gear - 1; }
+        if (gear == 1 && throttle <= 0.05 && rpm <= std::max(shiftDownRpm, idleRpm * 1.25)) {
+            shiftTimer = 0.0;
+            return 0;
+        }
+    }
+    return gear;
+}
 struct Reso {   // 2nd-order resonator (impulse-response form)
     double a1 = 0, a2 = 0, y1 = 0, y2 = 0;
     void set(double f, double Q, double fs) { const double r = std::exp(-kPi * f / Q / fs); a1 = 2 * r * std::cos(2 * kPi * f / fs); a2 = -r * r; }
@@ -273,6 +296,13 @@ private:
         double clutchTorque = 0.0, wheelDriveTorque = 0.0;
         const int gearCount = (int)S.gearRatios.size();
         ctl.gear = std::clamp(ctl.gear, 0, gearCount);
+        // Automatic mode selects first from neutral when the rider requests drive,
+        // then evaluates shift points independently of clutch/space-key state.
+        if (ctl.powertrainEnabled && ctl.automaticTransmission && gearCount > 0) {
+            ctl.gear = automaticGearStep(ctl.gear, gearCount, ctl.throttle, rpm(), ctl.idleRpm,
+                                         ctl.shiftUpRpm, ctl.shiftDownRpm, dt, shiftTimer);
+            if (ctl.gear == 0) ctl.clutch = 1.0;
+        }
         if (ctl.powertrainEnabled && ctl.gear > 0 && gearCount > 0) {
             const double totalRatio = S.primaryRatio * S.gearRatios[(size_t)ctl.gear - 1] * S.finalRatio;
             const double slip = wheelOmega * totalRatio - omega;
@@ -285,15 +315,8 @@ private:
             }
             clutchTorque = std::clamp(slip * 1.8, -clutchCapacity, clutchCapacity);
             wheelDriveTorque = -clutchTorque * totalRatio * S.drivetrainEfficiency;
-            // Automatic clutch coordination and shift strategy.
-            if (ctl.automaticTransmission) {
-                shiftTimer = std::max(0.0, shiftTimer - dt);
-                if (shiftTimer <= 0.0) {
-                    if (rpm() > ctl.shiftUpRpm && ctl.gear < gearCount) { ++ctl.gear; shiftTimer = 0.35; }
-                    else if (rpm() < ctl.shiftDownRpm && ctl.gear > 1) { --ctl.gear; shiftTimer = 0.35; }
-                }
-                ctl.clutch = 0.0;
-            }
+            // Automatic clutch coordination; shift decisions are handled above.
+            if (ctl.automaticTransmission) ctl.clutch = 0.0;
         } else if (ctl.powertrainEnabled) {
             ctl.clutch = 1.0; // neutral has no torque path
         }
