@@ -14,8 +14,9 @@ struct Structure {
     double priDia = 0.040, priL = 0.45, colDia = 0, colL = 0.2, coneL = 0.1, chamDia = 0, chamL = 0.3, tailDia = 0, tailL = 0.4;   // 0 = auto
     double runnerL = 0.10, runnerDia = 0, portCc = 300;   // intake runner (lumped inertance + port volume); runnerL<=0 = direct plenum feed. dia 0 = auto
     // Per-bike powertrain configuration. Ratios are listed from 1st gear upward.
-    double vehicleMass = 210.0, tyreRadius = 0.31, primaryRatio = 1.85, finalRatio = 2.80;
+    double vehicleMass = 200.0, riderMass = 75.0, tyreRadius = 0.31, primaryRatio = 1.85, finalRatio = 2.80;
     double drivetrainEfficiency = 0.92, wheelInertia = 1.2, rollingResistance = 0.015, aeroCdA = 0.65;
+    bool firstGearNeutralPattern = false; // false: N-1-2...; true: 1-N-2...
     std::vector<double> gearRatios{2.60, 1.85, 1.45, 1.20, 1.04, 0.92};
     int os = 2; double cell = 0.02;
     double D_run() const { return runnerDia > 0 ? runnerDia : 0.58 * cyl.bore; }
@@ -299,9 +300,10 @@ private:
         if (ctl.powertrainEnabled) {
             const double v = wheelOmega * S.tyreRadius;
             const double aero = 0.5 * 1.225 * S.aeroCdA * v * std::fabs(v);
-            const double rolling = S.vehicleMass * 9.80665 * S.rollingResistance * (v == 0 ? 0.0 : (v > 0 ? 1.0 : -1.0));
+            const double rolling = (S.vehicleMass + S.riderMass) * 9.80665 * S.rollingResistance * (v == 0 ? 0.0 : (v > 0 ? 1.0 : -1.0));
             const double wheelLoad = (aero + rolling) * S.tyreRadius;
-            const double wheelJ = std::max(0.1, S.wheelInertia + S.vehicleMass * S.tyreRadius * S.tyreRadius);
+            const double totalMass = std::max(20.0, S.vehicleMass + S.riderMass);
+            const double wheelJ = std::max(0.1, S.wheelInertia + totalMass * S.tyreRadius * S.tyreRadius);
             wheelOmega = std::max(0.0, wheelOmega + dt * (wheelDriveTorque - wheelLoad) / wheelJ);
         }
         // A loaded, coupled engine can naturally fall below its sustainable speed and stall.

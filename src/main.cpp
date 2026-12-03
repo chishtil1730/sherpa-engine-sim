@@ -213,7 +213,7 @@ static bool savePresetFile(const std::string& path, const phys::Structure& S, co
     if (!f) return false;
     f << std::setprecision(17);
     auto put = [&](const auto& v) { f << v << '\n'; };
-    put(4); put(S.offsets.size()); for (double v : S.offsets) put(v);
+    put(5); put(S.offsets.size()); for (double v : S.offsets) put(v);
     const auto& p = S.cyl;
     put(p.bore); put(p.stroke); put(p.rod); put(p.cr); put(p.nInt); put(p.nEx);
     put(p.intOpen); put(p.intDur); put(p.intLift); put(p.intDia);
@@ -228,9 +228,9 @@ static bool savePresetFile(const std::string& path, const phys::Structure& S, co
     put(C.exhGain); put(C.jetGain); put(C.blockGain); put(C.intakeGain); put(C.tickGain); put(C.popGain); put(C.gain);
     put((int)C.autoRevving); put((int)autoDisplacement); put(targetDisplacementCc);
     put(S.runnerL); put(S.runnerDia); put(S.portCc);
-    put(S.vehicleMass); put(S.tyreRadius); put(S.primaryRatio); put(S.finalRatio);
+    put(S.vehicleMass); put(S.riderMass); put(S.tyreRadius); put(S.primaryRatio); put(S.finalRatio);
     put(S.drivetrainEfficiency); put(S.wheelInertia); put(S.rollingResistance); put(S.aeroCdA);
-    put(S.gearRatios.size()); for (double v : S.gearRatios) put(v);
+    put(S.gearRatios.size()); for (double v : S.gearRatios) put(v); put(S.firstGearNeutralPattern);
     put(C.powertrainEnabled); put(C.automaticTransmission); put(C.gear); put(C.clutch);
     put(C.rpmLimit); put(C.rpmWarning); put(C.rpmRecovery); put(C.stallRpm); put(C.shiftUpRpm); put(C.shiftDownRpm);
     f.close();
@@ -247,7 +247,7 @@ static bool loadPresetFile(const std::string& path, phys::Structure& S, phys::Co
     if (!f) return false;
     auto get = [&](auto& v) { return static_cast<bool>(f >> v); };
     int version = 0; size_t count = 0;
-    if (!get(version) || (version < 1 || version > 4) || !get(count) || count < 1 || count > 8) return false;
+    if (!get(version) || (version < 1 || version > 5) || !get(count) || count < 1 || count > 8) return false;
     phys::Structure ns; phys::Controls nc;
     ns.offsets.resize(count); for (double& v : ns.offsets) if (!get(v)) return false;
     auto& p = ns.cyl; int spring = 0, autoRev = 0;
@@ -273,16 +273,17 @@ static bool loadPresetFile(const std::string& path, phys::Structure& S, phys::Co
     if (version >= 3 && (!get(ns.runnerL) || !get(ns.runnerDia) || !get(ns.portCc))) return false;
     if (version >= 4) {
         size_t gears = 0;
-        if (!get(ns.vehicleMass) || !get(ns.tyreRadius) || !get(ns.primaryRatio) || !get(ns.finalRatio) ||
+        if (!get(ns.vehicleMass) || (version >= 5 && !get(ns.riderMass)) || !get(ns.tyreRadius) || !get(ns.primaryRatio) || !get(ns.finalRatio) ||
             !get(ns.drivetrainEfficiency) || !get(ns.wheelInertia) || !get(ns.rollingResistance) || !get(ns.aeroCdA) ||
             !get(gears) || gears < 1 || gears > 12) return false;
         ns.gearRatios.resize(gears); for (double& v : ns.gearRatios) if (!get(v) || v <= 0.05 || v > 8.0) return false;
+        if (version >= 5 && !get(ns.firstGearNeutralPattern)) return false;
         if (!get(nc.powertrainEnabled) || !get(nc.automaticTransmission) || !get(nc.gear) || !get(nc.clutch) ||
             !get(nc.rpmLimit) || !get(nc.rpmWarning) || !get(nc.rpmRecovery) || !get(nc.stallRpm) ||
             !get(nc.shiftUpRpm) || !get(nc.shiftDownRpm)) return false;
         nc.gear = std::clamp(nc.gear, 0, (int)gears); nc.clutch = std::clamp(nc.clutch, 0.0, 1.0);
     }
-    if (ns.runnerL > 1.0 || ns.runnerDia < 0 || ns.portCc < 1.0 || ns.vehicleMass < 20 || ns.vehicleMass > 2000 ||
+    if (ns.runnerL > 1.0 || ns.runnerDia < 0 || ns.portCc < 1.0 || ns.vehicleMass < 20 || ns.vehicleMass > 2000 || ns.riderMass < 0 || ns.riderMass > 500 ||
         ns.tyreRadius < 0.1 || ns.tyreRadius > 1.0 || ns.primaryRatio <= 0 || ns.finalRatio <= 0 ||
         ns.drivetrainEfficiency <= 0 || ns.drivetrainEfficiency > 1.0) return false;
     nc.autoRevving = autoRev != 0; nc.starter = false;
@@ -445,11 +446,25 @@ int main() {
             if (c.powertrainEnabled) {
                 const char* transModes[] = {"Manual", "Automatic"}; int transMode = c.automaticTransmission ? 1 : 0;
                 if (ImGui::Combo("Transmission mode", &transMode, transModes, 2)) c.automaticTransmission = transMode == 1;
+                const int gearCountUI = (int)S.gearRatios.size();
+                auto positionOfGear = [&](int gear) { return S.firstGearNeutralPattern ? (gear == 0 ? 1 : gear == 1 ? 0 : gear) : gear; };
+                auto gearAtPosition = [&](int pos) { return S.firstGearNeutralPattern ? (pos == 0 ? 1 : pos == 1 ? 0 : pos) : pos; };
+                auto shiftManual = [&](int direction) {
+                    if (c.automaticTransmission || c.clutch < 0.80) return;
+                    int pos = positionOfGear(std::clamp(c.gear, 0, gearCountUI));
+                    pos = std::clamp(pos + direction, 0, gearCountUI);
+                    c.gear = gearAtPosition(pos);
+                };
                 ImGui::Text("Gear: %s", c.gear == 0 ? "N" : std::to_string(c.gear).c_str());
-                if (ImGui::Button("N")) { c.gear = 0; c.clutch = 1.0; }
-                ImGui::SameLine(); if (ImGui::Button("- Gear") && c.gear > 0) --c.gear;
-                ImGui::SameLine(); if (ImGui::Button("+ Gear") && c.gear < (int)S.gearRatios.size()) ++c.gear;
-                if (!c.automaticTransmission) SD("Clutch (1=disengaged)", &c.clutch, 0, 1, "%.2f");
+                ImGui::SameLine(); ImGui::TextDisabled("(pull clutch to shift)");
+                if (ImGui::Button("N")) { if (!c.automaticTransmission && c.clutch >= 0.80) c.gear = 0; }
+                ImGui::SameLine(); if (ImGui::Button("- Gear")) shiftManual(-1);
+                ImGui::SameLine(); if (ImGui::Button("+ Gear")) shiftManual(1);
+                if (!c.automaticTransmission) SD("Clutch lever (1=pulled / disengaged)", &c.clutch, 0, 1, "%.2f");
+                if (!c.automaticTransmission && ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && !ImGui::GetIO().WantCaptureKeyboard) {
+                    if (ImGui::IsKeyPressed(ImGuiKey_UpArrow, false)) shiftManual(1);
+                    if (ImGui::IsKeyPressed(ImGuiKey_DownArrow, false)) shiftManual(-1);
+                }
                 SD("Physical RPM limit", &c.rpmLimit, 3000, 20000, "%.0f");
                 SD("RPM warning", &c.rpmWarning, 2000, 20000, "%.0f");
                 SD("RPM recovery", &c.rpmRecovery, 2000, 20000, "%.0f");
@@ -536,17 +551,31 @@ int main() {
             SD("Rod [mm]", &cy.rod, 0.06, 0.20, "%.1f", true, 1e3);
             SD("Compression ratio", &cy.cr, 6, 16, "%.1f", true); SD("Flywheel inertia [kg m2]", &S.inertia, 0.01, 0.5, "%.3f", true);
             if (ImGui::TreeNode("Vehicle & gearing configuration")) {
-                SD("Vehicle mass [kg]", &S.vehicleMass, 50, 1200, "%.1f", true);
-                SD("Rear tyre radius [m]", &S.tyreRadius, 0.18, 0.45, "%.3f", true);
-                SD("Primary reduction", &S.primaryRatio, 1.0, 4.5, "%.3f", true);
-                SD("Final drive ratio", &S.finalRatio, 1.0, 6.0, "%.3f", true);
+                ImGui::TextDisabled("All mass values are kg. Ratios are reduction ratios (input speed / output speed).");
+                SD("Bike mass [kg]", &S.vehicleMass, 50, 1200, "%.1f", true);
+                SD("Rider + luggage mass [kg]", &S.riderMass, 0, 500, "%.1f", true);
+                ImGui::Text("Combined running mass: %.1f kg", S.vehicleMass + S.riderMass);
+                SD("Rear tyre rolling radius [m]", &S.tyreRadius, 0.18, 0.45, "%.3f", true);
+                SD("Primary reduction ratio", &S.primaryRatio, 1.0, 4.5, "%.3f", true);
+                SD("Final drive ratio (rear/front sprocket)", &S.finalRatio, 1.0, 6.0, "%.3f", true);
                 SD("Drivetrain efficiency", &S.drivetrainEfficiency, 0.70, 1.0, "%.3f", true);
-                SD("Wheel inertia [kg m2]", &S.wheelInertia, 0.1, 5.0, "%.2f", true);
-                SD("Rolling resistance", &S.rollingResistance, 0.001, 0.05, "%.3f", true);
-                SD("Aerodynamic CdA [m2]", &S.aeroCdA, 0.2, 1.2, "%.3f", true);
+                SD("Combined wheel inertia [kg m2]", &S.wheelInertia, 0.1, 8.0, "%.2f", true);
+                SD("Rolling resistance coefficient", &S.rollingResistance, 0.001, 0.05, "%.4f", true);
+                SD("Aerodynamic CdA [m2]", &S.aeroCdA, 0.2, 1.5, "%.3f", true);
+                int pattern = S.firstGearNeutralPattern ? 1 : 0;
+                const char* patterns[] = {"N-1-2-3-4-5-6 (neutral below 1st)", "1-N-2-3-4-5-6 (neutral between 1st/2nd)"};
+                if (ImGui::Combo("Shift pattern", &pattern, patterns, 2)) {
+                    S.firstGearNeutralPattern = pattern == 1;
+                    c.gear = 0;
+                }
                 int gearCount = (int)S.gearRatios.size();
-                if (SI("Forward gears", &gearCount, 1, 12, true)) S.gearRatios.resize((size_t)gearCount, S.gearRatios.empty() ? 1.0 : S.gearRatios.back());
-                for (int gi = 0; gi < (int)S.gearRatios.size(); ++gi) { char gl[40]; std::snprintf(gl, sizeof gl, "Gear %d ratio", gi + 1); SD(gl, &S.gearRatios[(size_t)gi], 0.2, 4.5, "%.3f", true); }
+                if (SI("Number of forward gears", &gearCount, 1, 12, true)) {
+                    S.gearRatios.resize((size_t)gearCount, S.gearRatios.empty() ? 1.0 : S.gearRatios.back());
+                    c.gear = std::clamp(c.gear, 0, gearCount);
+                }
+                if (ImGui::Button("+ Add gear")) { if (S.gearRatios.size() < 12) S.gearRatios.push_back(S.gearRatios.empty() ? 1.0 : S.gearRatios.back() * 0.90); }
+                ImGui::SameLine(); if (ImGui::Button("- Remove top gear")) { if (S.gearRatios.size() > 1) { S.gearRatios.pop_back(); c.gear = std::min(c.gear, (int)S.gearRatios.size()); } }
+                for (int gi = 0; gi < (int)S.gearRatios.size(); ++gi) { char gl[48]; std::snprintf(gl, sizeof gl, "Gear %d ratio", gi + 1); SD(gl, &S.gearRatios[(size_t)gi], 0.2, 8.0, "%.3f", true); }
                 ImGui::TreePop();
             }
             double dispNow; { std::lock_guard<std::mutex> lk(mtx); dispNow = e.displacement(); }
