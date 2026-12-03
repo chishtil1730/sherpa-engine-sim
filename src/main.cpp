@@ -213,7 +213,7 @@ static bool savePresetFile(const std::string& path, const phys::Structure& S, co
     if (!f) return false;
     f << std::setprecision(17);
     auto put = [&](const auto& v) { f << v << '\n'; };
-    put(3); put(S.offsets.size()); for (double v : S.offsets) put(v);
+    put(4); put(S.offsets.size()); for (double v : S.offsets) put(v);
     const auto& p = S.cyl;
     put(p.bore); put(p.stroke); put(p.rod); put(p.cr); put(p.nInt); put(p.nEx);
     put(p.intOpen); put(p.intDur); put(p.intLift); put(p.intDia);
@@ -228,6 +228,11 @@ static bool savePresetFile(const std::string& path, const phys::Structure& S, co
     put(C.exhGain); put(C.jetGain); put(C.blockGain); put(C.intakeGain); put(C.tickGain); put(C.popGain); put(C.gain);
     put((int)C.autoRevving); put((int)autoDisplacement); put(targetDisplacementCc);
     put(S.runnerL); put(S.runnerDia); put(S.portCc);
+    put(S.vehicleMass); put(S.tyreRadius); put(S.primaryRatio); put(S.finalRatio);
+    put(S.drivetrainEfficiency); put(S.wheelInertia); put(S.rollingResistance); put(S.aeroCdA);
+    put(S.gearRatios.size()); for (double v : S.gearRatios) put(v);
+    put(C.powertrainEnabled); put(C.automaticTransmission); put(C.gear); put(C.clutch);
+    put(C.rpmLimit); put(C.rpmWarning); put(C.rpmRecovery); put(C.stallRpm); put(C.shiftUpRpm); put(C.shiftDownRpm);
     f.close();
     std::error_code ec;
     if (f.fail()) { std::filesystem::remove(tmp, ec); return false; }
@@ -242,7 +247,7 @@ static bool loadPresetFile(const std::string& path, phys::Structure& S, phys::Co
     if (!f) return false;
     auto get = [&](auto& v) { return static_cast<bool>(f >> v); };
     int version = 0; size_t count = 0;
-    if (!get(version) || (version < 1 || version > 3) || !get(count) || count < 1 || count > 8) return false;
+    if (!get(version) || (version < 1 || version > 4) || !get(count) || count < 1 || count > 8) return false;
     phys::Structure ns; phys::Controls nc;
     ns.offsets.resize(count); for (double& v : ns.offsets) if (!get(v)) return false;
     auto& p = ns.cyl; int spring = 0, autoRev = 0;
@@ -266,7 +271,20 @@ static bool loadPresetFile(const std::string& path, phys::Structure& S, phys::Co
     double targetCc = 0.0;
     if (version >= 2 && (!get(autoDisp) || !get(targetCc))) return false;
     if (version >= 3 && (!get(ns.runnerL) || !get(ns.runnerDia) || !get(ns.portCc))) return false;
-    if (ns.runnerL > 1.0 || ns.runnerDia < 0 || ns.portCc < 1.0) return false;
+    if (version >= 4) {
+        size_t gears = 0;
+        if (!get(ns.vehicleMass) || !get(ns.tyreRadius) || !get(ns.primaryRatio) || !get(ns.finalRatio) ||
+            !get(ns.drivetrainEfficiency) || !get(ns.wheelInertia) || !get(ns.rollingResistance) || !get(ns.aeroCdA) ||
+            !get(gears) || gears < 1 || gears > 12) return false;
+        ns.gearRatios.resize(gears); for (double& v : ns.gearRatios) if (!get(v) || v <= 0.05 || v > 8.0) return false;
+        if (!get(nc.powertrainEnabled) || !get(nc.automaticTransmission) || !get(nc.gear) || !get(nc.clutch) ||
+            !get(nc.rpmLimit) || !get(nc.rpmWarning) || !get(nc.rpmRecovery) || !get(nc.stallRpm) ||
+            !get(nc.shiftUpRpm) || !get(nc.shiftDownRpm)) return false;
+        nc.gear = std::clamp(nc.gear, 0, (int)gears); nc.clutch = std::clamp(nc.clutch, 0.0, 1.0);
+    }
+    if (ns.runnerL > 1.0 || ns.runnerDia < 0 || ns.portCc < 1.0 || ns.vehicleMass < 20 || ns.vehicleMass > 2000 ||
+        ns.tyreRadius < 0.1 || ns.tyreRadius > 1.0 || ns.primaryRatio <= 0 || ns.finalRatio <= 0 ||
+        ns.drivetrainEfficiency <= 0 || ns.drivetrainEfficiency > 1.0) return false;
     nc.autoRevving = autoRev != 0; nc.starter = false;
     if (ns.os < 1 || ns.os > 4 || ns.cell < 0.005 || ns.cell > 0.1 ||
         p.bore <= 0 || p.stroke <= 0 || p.rod <= 0 || p.cr <= 1 ||
@@ -422,6 +440,23 @@ int main() {
             if (!dynoRunActive) SD("Hold RPM (dyno, 0=free)", &c.holdRpm, 0, 14000, "%.0f");
             else ImGui::TextDisabled("Hold RPM: dyno sweep control");
             SD("Idle RPM", &c.idleRpm, 500, 3000, "%.0f");
+            ImGui::Separator(); ImGui::TextUnformatted("Powertrain");
+            ImGui::Checkbox("Enable transmission / vehicle dynamics", &c.powertrainEnabled);
+            if (c.powertrainEnabled) {
+                const char* transModes[] = {"Manual", "Automatic"}; int transMode = c.automaticTransmission ? 1 : 0;
+                if (ImGui::Combo("Transmission mode", &transMode, transModes, 2)) c.automaticTransmission = transMode == 1;
+                ImGui::Text("Gear: %s", c.gear == 0 ? "N" : std::to_string(c.gear).c_str());
+                if (ImGui::Button("N")) { c.gear = 0; c.clutch = 1.0; }
+                ImGui::SameLine(); if (ImGui::Button("- Gear") && c.gear > 0) --c.gear;
+                ImGui::SameLine(); if (ImGui::Button("+ Gear") && c.gear < (int)S.gearRatios.size()) ++c.gear;
+                if (!c.automaticTransmission) SD("Clutch (1=disengaged)", &c.clutch, 0, 1, "%.2f");
+                SD("Physical RPM limit", &c.rpmLimit, 3000, 20000, "%.0f");
+                SD("RPM warning", &c.rpmWarning, 2000, 20000, "%.0f");
+                SD("RPM recovery", &c.rpmRecovery, 2000, 20000, "%.0f");
+                SD("Stall threshold RPM", &c.stallRpm, 200, 1500, "%.0f");
+                SD("Auto shift up RPM", &c.shiftUpRpm, 2000, 20000, "%.0f");
+                SD("Auto shift down RPM", &c.shiftDownRpm, 800, 12000, "%.0f");
+            }
             ImGui::Checkbox("Auto revving (legacy hunting idle)", &c.autoRevving);
             // The hold-to-start control behaves like a real starter: pressing it
             // enables ignition and cranks; releasing it stops cranking. If the
@@ -460,7 +495,7 @@ int main() {
             if (autoStart && engineRunning) autoStart = false;
             c.ignitionOn = ignitionOn;
             c.starter = ignitionOn && !engineRunning && (held || autoStart);
-            ImGui::TextDisabled("Engine: %s", engineRunning ? "RUNNING" : (c.starter ? "STARTING" : "OFF"));
+            ImGui::TextDisabled("Engine: %s", c.stalled ? "STALLED - disengage clutch and restart" : (engineRunning ? "RUNNING" : (c.starter ? "STARTING" : "OFF")));
             double lg = std::log10(c.gain); SD("Volume (log10)", &lg, -3.5, -0.5, "%.2f"); c.gain = std::pow(10.0, lg);
             const double oldMicDistance = S.micDistance;
             SD("Mic distance [m]", &S.micDistance, 0.1, 10, "%.2f");
@@ -500,6 +535,20 @@ int main() {
             }
             SD("Rod [mm]", &cy.rod, 0.06, 0.20, "%.1f", true, 1e3);
             SD("Compression ratio", &cy.cr, 6, 16, "%.1f", true); SD("Flywheel inertia [kg m2]", &S.inertia, 0.01, 0.5, "%.3f", true);
+            if (ImGui::TreeNode("Vehicle & gearing configuration")) {
+                SD("Vehicle mass [kg]", &S.vehicleMass, 50, 1200, "%.1f", true);
+                SD("Rear tyre radius [m]", &S.tyreRadius, 0.18, 0.45, "%.3f", true);
+                SD("Primary reduction", &S.primaryRatio, 1.0, 4.5, "%.3f", true);
+                SD("Final drive ratio", &S.finalRatio, 1.0, 6.0, "%.3f", true);
+                SD("Drivetrain efficiency", &S.drivetrainEfficiency, 0.70, 1.0, "%.3f", true);
+                SD("Wheel inertia [kg m2]", &S.wheelInertia, 0.1, 5.0, "%.2f", true);
+                SD("Rolling resistance", &S.rollingResistance, 0.001, 0.05, "%.3f", true);
+                SD("Aerodynamic CdA [m2]", &S.aeroCdA, 0.2, 1.2, "%.3f", true);
+                int gearCount = (int)S.gearRatios.size();
+                if (SI("Forward gears", &gearCount, 1, 12, true)) S.gearRatios.resize((size_t)gearCount, S.gearRatios.empty() ? 1.0 : S.gearRatios.back());
+                for (int gi = 0; gi < (int)S.gearRatios.size(); ++gi) { char gl[40]; std::snprintf(gl, sizeof gl, "Gear %d ratio", gi + 1); SD(gl, &S.gearRatios[(size_t)gi], 0.2, 4.5, "%.3f", true); }
+                ImGui::TreePop();
+            }
             double dispNow; { std::lock_guard<std::mutex> lk(mtx); dispNow = e.displacement(); }
             ImGui::Text("Displacement %.1f cc", dispNow * 1e6);
             SD("Plenum [L]", &S.plenumL, 0.2, 20, "%.1f", true); SD("Throttle body dia [mm]", &S.thrDia, 0.02, 0.09, "%.0f", true, 1e3);
@@ -666,16 +715,18 @@ int main() {
         const ImVec2 dynoAvail = ImGui::GetContentRegionAvail();
         dynoPlot(dynoRpm, dynoTorque, dynoPower, dynoValid, ImVec2(std::max(240.0f, dynoAvail.x - 8.0f), 300.0f), dynoPowerUnit);
         Cylinder cl;
-        double rpmNow, crankNow, peakNow, torqueNow, powerNow, mapNow, exhTempNow, exhFlowNow, mic, outputPeak;
+        double rpmNow, crankNow, peakNow, torqueNow, powerNow, mapNow, exhTempNow, exhFlowNow, mic, outputPeak, vehicleSpeedNow;
         long popCount;
         {
             std::lock_guard<std::mutex> lk(mtx);
             cl = e.cylinder(0);
-            rpmNow = e.rpm(); crankNow = e.crankDeg(); peakNow = e.pkLast;
+            rpmNow = e.rpm(); crankNow = e.crankDeg(); peakNow = e.pkLast; vehicleSpeedNow = e.vehicleSpeedKmh();
             torqueNow = e.brakeNm(); powerNow = e.powerKW(); mapNow = e.pMan();
             exhTempNow = e.exhaustT(); exhFlowNow = e.exhaustFlow();
             mic = e.micPk; outputPeak = e.outPk; popCount = e.pops;
         }
+        ImGui::Text("Vehicle %.1f km/h | Gear %s | clutch %.2f | %s%s", vehicleSpeedNow, c.gear == 0 ? "N" : std::to_string(c.gear).c_str(), c.clutch, c.limiterActive ? "LIMITER " : "", c.overRev ? "MECHANICAL OVER-REV" : (c.stalled ? "STALLED" : ""));
+        if (rpmNow >= std::min(c.rpmWarning, c.rpmLimit)) ImGui::TextColored(ImVec4(1, 0.55f, 0.15f, 1), "RPM WARNING: approaching physical limit %.0f RPM", c.rpmLimit);
         ImGui::Text("RPM %.0f | crank %.0f deg | cyl p %.1f bar | T %.0f K | peak p (last cycle) %.1f bar | torque %.1f Nm | power %.1f kW | MAP %.0f kPa | exh T %.0f K",
                     rpmNow, crankNow, cl.p / 1e5, cl.T, peakNow / 1e5, torqueNow, powerNow, mapNow / 1e3, exhTempNow);
         ImGui::Text("Charge %.1f mg (fuel %.2f mg, burnt %.2f mg) | exhaust flow %.1f g/s | firing %.1f Hz | pops %ld",

@@ -13,6 +13,10 @@ struct Structure {
     double thrDia = 0.045, plenumL = 3.0, inertia = 0.08, micDistance = 1.0;
     double priDia = 0.040, priL = 0.45, colDia = 0, colL = 0.2, coneL = 0.1, chamDia = 0, chamL = 0.3, tailDia = 0, tailL = 0.4;   // 0 = auto
     double runnerL = 0.10, runnerDia = 0, portCc = 300;   // intake runner (lumped inertance + port volume); runnerL<=0 = direct plenum feed. dia 0 = auto
+    // Per-bike powertrain configuration. Ratios are listed from 1st gear upward.
+    double vehicleMass = 210.0, tyreRadius = 0.31, primaryRatio = 1.85, finalRatio = 2.80;
+    double drivetrainEfficiency = 0.92, wheelInertia = 1.2, rollingResistance = 0.015, aeroCdA = 0.65;
+    std::vector<double> gearRatios{2.60, 1.85, 1.45, 1.20, 1.04, 0.92};
     int os = 2; double cell = 0.02;
     double D_run() const { return runnerDia > 0 ? runnerDia : 0.58 * cyl.bore; }
     double D_col() const { return colDia > 0 ? colDia : priDia * std::sqrt((double)offsets.size()) * 0.8; }
@@ -22,6 +26,13 @@ struct Structure {
 struct Controls {
     double throttle = 0.7, sparkBTDC = 28, afr = 13.5, burnDur = 65, wiebeM = 2.0, combEff = 0.9;
     double holdRpm = 0, idleRpm = 1100; bool starter = false, autoRevving = false, ignitionOn = false;
+    // Powertrain is opt-in so the original engine-only/dyno workflow is unchanged.
+    bool powertrainEnabled = false, automaticTransmission = false;
+    int gear = 0;                    // 0 = neutral, 1..N = forward gears
+    double clutch = 1.0;             // 1 = disengaged, 0 = fully engaged
+    double rpmLimit = 12500, rpmWarning = 12000, rpmRecovery = 12200;
+    double stallRpm = 450, shiftUpRpm = 9500, shiftDownRpm = 3500;
+    bool limiterActive = false, stalled = false, overRev = false;
     double packing = 150, friction = 0.03, hw = 80;
     double exhGain = 1, jetGain = 1, blockGain = 1, intakeGain = 1, tickGain = 1, popGain = 1, gain = 0.02;
 };
@@ -67,6 +78,10 @@ public:
     // Engine output torque, averaged over a complete 720-degree four-stroke cycle.
     // The dyno brake command is exposed separately; it is a load, not engine torque.
     double brakeNm() const { return shaftTorque; }
+    double vehicleSpeedKmh() const { return wheelOmega * S.tyreRadius * 3.6; }
+    int currentGear() const { return ctl.gear; }
+    bool isStalled() const { return ctl.stalled; }
+    bool limiterIsActive() const { return ctl.limiterActive; }
     double powerKW() const { return shaftTorque * omega * 1e-3; }
     double dynoBrakeNm() const { return brake; }
     double pMan() const { return pman; }
@@ -102,6 +117,7 @@ private:
     double theta = 360, omega = 0, J = 0.08, Vp = 3e-3, pman = kPamb, thr = 0, idleInt = 0, brake = 0, brakeI = 0, exT = 500, exFuel = 0;
     double pkRun = 0, prevPh0 = 0, micR = 1, delay = 0, mPrev = 0, mThrPrev = 0, radLp = 0, radL2 = 0, radL3 = 0, aR = 1, aJ = 0, jetLp = 0, uS = 0, tickImp = 0;
     double idleRpmPrev = 0, idleRate = 0; bool idleRateValid = false;
+    double wheelOmega = 0.0, shiftTimer = 0.0;
     // Cycle-integrated indicated work and modeled friction work for dyno output.
     double cycleGasWork = 0.0, cycleFrictionWork = 0.0, shaftTorque = 0.0;
     std::int64_t lastTorqueCycle = 0;
@@ -173,7 +189,7 @@ private:
             Cylinder& c = cyl[i]; CS& s = st[i]; const CylinderParams& P = c.P;
             const double thi = theta - S.offsets[i], ph = std::fmod(thi + 1440.0, 720.0);
             if (!ctl.ignitionOn) s.burning = false;
-            if (ctl.ignitionOn && !s.burning && std::floor((thi - sp) / 720.0) > std::floor((thi - dth - sp) / 720.0)) {
+            if (ctl.ignitionOn && !ctl.stalled && !s.burning && std::floor((thi - sp) / 720.0) > std::floor((thi - dth - sp) / 720.0)) {
                 s.mfTot = std::min(c.mf, c.airMass() / kAFRst);
                 s.mis = overrun && urand() < 0.2 * ctl.popGain;
                 if (s.mis) ++pops;
@@ -245,6 +261,55 @@ private:
                Tf = omega > 0 ? fmep * Vd / (4 * kPi) : 0;
         const double Ts = ctl.starter ? (ctl.autoRevving ? 40.0 : 8.0) : 0.0, Tg = omega > 2 ? Wg / (omega * dt) : 0.0;
 
+        // Physical rev limiter: independent of the optional dyno hold controller.
+        const double limit = std::max(1000.0, ctl.rpmLimit);
+        if (rpm() >= limit) ctl.limiterActive = true;
+        else if (rpm() <= std::min(ctl.rpmRecovery, limit - 50.0)) ctl.limiterActive = false;
+        if (ctl.limiterActive) { for (auto& cs : st) cs.burning = false; }
+
+        // Sequential gearbox + wet-clutch approximation. A compliant clutch transfers
+        // torque in either direction, so closed-throttle wheel drive produces engine braking.
+        double clutchTorque = 0.0, wheelDriveTorque = 0.0;
+        const int gearCount = (int)S.gearRatios.size();
+        ctl.gear = std::clamp(ctl.gear, 0, gearCount);
+        if (ctl.powertrainEnabled && ctl.gear > 0 && gearCount > 0) {
+            const double totalRatio = S.primaryRatio * S.gearRatios[(size_t)ctl.gear - 1] * S.finalRatio;
+            const double slip = wheelOmega * totalRatio - omega;
+            double clutchCapacity = 180.0 * (1.0 - std::clamp(ctl.clutch, 0.0, 1.0));
+            if (ctl.automaticTransmission) {
+                // Torque-converter-like launch coordination: progressively raise
+                // clutch capacity as engine speed rises above idle, preventing a
+                // standing-start stall while retaining finite clutch slip.
+                clutchCapacity = std::clamp(20.0 + 0.16 * (rpm() - ctl.idleRpm), 20.0, 180.0);
+            }
+            clutchTorque = std::clamp(slip * 1.8, -clutchCapacity, clutchCapacity);
+            wheelDriveTorque = -clutchTorque * totalRatio * S.drivetrainEfficiency;
+            // Automatic clutch coordination and shift strategy.
+            if (ctl.automaticTransmission) {
+                shiftTimer = std::max(0.0, shiftTimer - dt);
+                if (shiftTimer <= 0.0) {
+                    if (rpm() > ctl.shiftUpRpm && ctl.gear < gearCount) { ++ctl.gear; shiftTimer = 0.35; }
+                    else if (rpm() < ctl.shiftDownRpm && ctl.gear > 1) { --ctl.gear; shiftTimer = 0.35; }
+                }
+                ctl.clutch = 0.0;
+            }
+        } else if (ctl.powertrainEnabled) {
+            ctl.clutch = 1.0; // neutral has no torque path
+        }
+        if (ctl.powertrainEnabled) {
+            const double v = wheelOmega * S.tyreRadius;
+            const double aero = 0.5 * 1.225 * S.aeroCdA * v * std::fabs(v);
+            const double rolling = S.vehicleMass * 9.80665 * S.rollingResistance * (v == 0 ? 0.0 : (v > 0 ? 1.0 : -1.0));
+            const double wheelLoad = (aero + rolling) * S.tyreRadius;
+            const double wheelJ = std::max(0.1, S.wheelInertia + S.vehicleMass * S.tyreRadius * S.tyreRadius);
+            wheelOmega = std::max(0.0, wheelOmega + dt * (wheelDriveTorque - wheelLoad) / wheelJ);
+        }
+        // A loaded, coupled engine can naturally fall below its sustainable speed and stall.
+        if (ctl.powertrainEnabled && ctl.ignitionOn && ctl.gear > 0 && ctl.clutch < 0.15 &&
+            rpm() < ctl.stallRpm && !ctl.starter) ctl.stalled = true;
+        if (ctl.starter && rpm() > std::max(650.0, ctl.stallRpm + 100.0)) ctl.stalled = false;
+        if (ctl.powertrainEnabled && ctl.gear > 0 && ctl.clutch < 0.1 && rpm() > limit * 1.08) { ctl.overRev = true; ctl.stalled = true; }
+
         // A dyno's measured engine torque is cycle work divided by crank angle.
         // Do not report the brake controller's commanded load as engine output.
         cycleGasWork += Wg;
@@ -260,7 +325,8 @@ private:
             lastTorqueCycle = torqueCycle;
         }
 
-        omega = std::max(0.0, omega + dt * (Tg - Tf - brake + Ts) / J);
+        const double combustionTorque = ctl.limiterActive || ctl.stalled ? 0.0 : Tg;
+        omega = std::max(0.0, omega + dt * (combustionTorque - Tf - brake + Ts + clutchTorque) / J);
         exT += 2e-4 * (ex.pri[0].T0() - exT);
         // exhaust (sub-stepped to the CFL limit)
         const int ns = std::max(1, (int)std::ceil(dt * ex.maxSpeed() / (0.8 * ex.dxMin())));
