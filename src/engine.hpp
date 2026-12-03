@@ -183,8 +183,9 @@ private:
             const double Vold = c.V, Vnew = c.volume(std::fmod(ph, 360.0));
             double Ain, Aex;
             if (P.springValveMode) {
-                const double camIn = camLift(ph, P.intOpen, P.intDur, P.intLift);
-                const double camEx = camLift(ph, P.exOpen, P.exDur, P.exLift);
+                const double crankRate = omega * 180.0 / kPi;
+                const CamKinematics camIn = camKinematics(ph, P.intOpen, P.intDur, P.intLift, crankRate);
+                const CamKinematics camEx = camKinematics(ph, P.exOpen, P.exDur, P.exLift, crankRate);
                 const double liftIn = advanceSpringValve(s.intakeValve, camIn, dt, P.valveMass,
                     P.valveSpringRate, P.valvePreload, P.valveDamping, P.valveSeatRestitution);
                 const double liftEx = advanceSpringValve(s.exhaustValve, camEx, dt, P.valveMass,

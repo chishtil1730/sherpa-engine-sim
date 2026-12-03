@@ -37,6 +37,17 @@ public:
         return {r, u, std::max((g - 1.0) * (c.e - 0.5 * c.m * u), 500.0)};
     }
     Cons fromPrim(const Prim& w) const { return {w.r, w.r * w.u, w.p / (g - 1.0) + 0.5 * w.r * w.u * w.u}; }
+    // Keep conservative states physically admissible after explicit RK stages.
+    // The pressure floor is already used by toPrim(); enforce the matching
+    // internal-energy floor here so invalid states cannot persist between stages.
+    void enforceAdmissible(Cons& u) const {
+        if (!std::isfinite(u.r) || u.r < 1e-3) u.r = 1e-3;
+        if (!std::isfinite(u.m)) u.m = 0.0;
+        const double kinetic = 0.5 * u.m * u.m / u.r;
+        const double minInternal = 500.0 / (g - 1.0);
+        if (!std::isfinite(u.e) || u.e < kinetic + minInternal)
+            u.e = kinetic + minInternal;
+    }
     Cons flux(const Prim& w) const {
         const double E = w.p / (g - 1.0) + 0.5 * w.r * w.u * w.u;
         return {w.r * w.u, w.r * w.u * w.u + w.p, w.u * (E + w.p)};
@@ -97,11 +108,20 @@ public:
         }
     }
     void predict(double dt) {
-        for (int k = 0; k < N; ++k) { const Cons &u = U[k + 2], &d = dU[k]; U1[k + 2] = {std::max(u.r + dt * d.r, 1e-3), u.m + dt * d.m, u.e + dt * d.e}; }
+        for (int k = 0; k < N; ++k) {
+            const Cons& u = U[k + 2]; const Cons& d = dU[k]; Cons& next = U1[k + 2];
+            next = {u.r + dt * d.r, u.m + dt * d.m, u.e + dt * d.e};
+            enforceAdmissible(next);
+        }
     }
     void correct(double dt) {
-        for (int k = 0; k < N; ++k) { const Cons &a = U1[k + 2], &d = dU1[k]; Cons& u = U[k + 2];
-            u = {std::max(0.5 * (u.r + a.r + dt * d.r), 1e-3), 0.5 * (u.m + a.m + dt * d.m), 0.5 * (u.e + a.e + dt * d.e)}; }
+        for (int k = 0; k < N; ++k) {
+            const Cons& a = U1[k + 2]; const Cons& d = dU1[k]; Cons& u = U[k + 2];
+            u = {0.5 * (u.r + a.r + dt * d.r),
+                 0.5 * (u.m + a.m + dt * d.m),
+                 0.5 * (u.e + a.e + dt * d.e)};
+            enforceAdmissible(u);
+        }
     }
     void sources(double dt) {   // wall heat transfer + acoustic packing damping (operator split)
         for (int k = 0; k < N; ++k) {

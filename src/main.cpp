@@ -50,7 +50,7 @@ static void audioCb(ma_device*, void* out, const void*, ma_uint32 n) {
 static void fft(std::vector<std::complex<double>>& a) {
     const size_t N = a.size();
     for (size_t i = 1, j = 0; i < N; ++i) { size_t bit = N >> 1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit; if (i < j) std::swap(a[i], a[j]); }
-    for (size_t len = 2; len <= N; len <<= 1) { auto wl = std::polar(1.0, -2 * M_PI / len);
+    for (size_t len = 2; len <= N; len <<= 1) { auto wl = std::polar(1.0, -2 * kPi / len);
         for (size_t i = 0; i < N; i += len) { std::complex<double> w(1); for (size_t k = 0; k < len / 2; ++k, w *= wl) { auto u = a[i + k], v = a[i + k + len / 2] * w; a[i + k] = u + v; a[i + k + len / 2] = u - v; } } }
 }
 struct VLine { float x; ImU32 col; };
@@ -66,7 +66,10 @@ static void plot(const char* title, const float* x, const float* y, int n, ImVec
     auto X = [&](float v) { return p0.x + (v - xmin) / (xmax - xmin) * sz.x; }; auto Y = [&](float v) { return p1.y - (v - ymin) / (ymax - ymin) * sz.y; };
     for (const auto& l : vl) dl->AddLine({X(l.x), p0.y}, {X(l.x), p1.y}, l.col);
     if (ymin < 0 && ymax > 0) dl->AddLine({p0.x, Y(0)}, {p1.x, Y(0)}, IM_COL32(70, 70, 80, 255));
-    std::vector<ImVec2> pts(n); for (int i = 0; i < n; ++i) pts[i] = {X(x[i]), Y(y[i])};
+    // Reuse plot vertices across frames; plot() is called six times per frame.
+    static std::vector<ImVec2> pts;
+    pts.resize((size_t)n);
+    for (int i = 0; i < n; ++i) pts[(size_t)i] = {X(x[i]), Y(y[i])};
     dl->AddPolyline(pts.data(), n, col, 0, 1.5f); dl->PopClipRect();
     char s[64]; std::snprintf(s, sizeof s, "%.4g %s", ymax, yl); dl->AddText({p0.x + 3, p0.y + 1}, IM_COL32(200, 200, 200, 255), s);
     std::snprintf(s, sizeof s, "%.4g", ymin); dl->AddText({p0.x + 3, p1.y - 14}, IM_COL32(200, 200, 200, 255), s);
@@ -318,7 +321,8 @@ int main() {
     };
     refreshPresets();
     auto rebuild = [&]() { ignitionOn = false; autoStart = false; auto n = std::make_unique<Engine>(FS, S); { std::lock_guard<std::mutex> lk(mtx); if (eng) n->ctl = eng->ctl; n->ctl.starter = false; n->ctl.ignitionOn = false; n->ctl.throttle = 0.0; eng.swap(n); } };
-    rebuild(); eng->ctl.starter = false; eng->ctl.ignitionOn = false; eng->ctl.throttle = 0.0;
+    rebuild();
+    { std::lock_guard<std::mutex> lk(mtx); eng->ctl.starter = false; eng->ctl.ignitionOn = false; eng->ctl.throttle = 0.0; }
     ma_device dev; ma_device_config dc = ma_device_config_init(ma_device_type_playback);
     dc.playback.format = ma_format_f32; dc.playback.channels = 1; dc.sampleRate = FS; dc.dataCallback = audioCb; dc.periodSizeInFrames = 480;
     if (ma_device_init(nullptr, &dc, &dev) != MA_SUCCESS || ma_device_start(&dev) != MA_SUCCESS) { std::fprintf(stderr, "audio init failed\n"); return 1; }
@@ -387,7 +391,7 @@ int main() {
         ImGui::PopID();
         return changed;
     };
-    std::vector<float> px, pp, pd, bx(720), by(720), sx, sy, mx, my;
+    std::vector<float> px, pp, pd, bx(720), by(720), sx, sy, mx, my, pvx, pvy;
     // One live sample per 50-RPM bin; bins are refreshed as the engine sweeps through them.
     std::vector<float> dynoRpm(281, 0.0f), dynoTorque(281, 0.0f), dynoPower(281, 0.0f);
     std::vector<unsigned char> dynoValid(281, 0);
@@ -404,7 +408,12 @@ int main() {
     std::vector<std::complex<double>> fa(4096);
     while (!glfwWindowShouldClose(win)) {
         glfwPollEvents(); ImGui_ImplOpenGL3_NewFrame(); ImGui_ImplGlfw_NewFrame(); ImGui::NewFrame();
-        Engine& e = *eng; Controls& c = e.ctl; CylinderParams& cy = S.cyl;
+        Engine& e = *eng;
+        // Edit a GUI-owned controls copy. The worker sees one coherent snapshot
+        // applied under mtx near the end of the frame, never partially edited fields.
+        Controls c;
+        { std::lock_guard<std::mutex> lk(mtx); c = e.ctl; }
+        CylinderParams& cy = S.cyl;
         ImGui::SetNextWindowPos({0, 0}); ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
         ImGui::Begin("main", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
         ImGui::BeginChild("controls", {430, 0}, ImGuiChildFlags_Borders);
@@ -419,7 +428,8 @@ int main() {
             // engine has not caught yet, ignition is switched back off on release.
             ImGui::Button("Starter (hold)");
             const bool held = ImGui::IsItemActive();
-            const bool engineRunning = e.rpm() > 700.0;
+            double currentRpm; { std::lock_guard<std::mutex> lk(mtx); currentRpm = e.rpm(); }
+            const bool engineRunning = currentRpm > 700.0;
 
             if (held) {
                 ignitionOn = true;
@@ -454,7 +464,7 @@ int main() {
             double lg = std::log10(c.gain); SD("Volume (log10)", &lg, -3.5, -0.5, "%.2f"); c.gain = std::pow(10.0, lg);
             const double oldMicDistance = S.micDistance;
             SD("Mic distance [m]", &S.micDistance, 0.1, 10, "%.2f");
-            if (S.micDistance != oldMicDistance) e.setMic(S.micDistance);
+            if (S.micDistance != oldMicDistance) { std::lock_guard<std::mutex> lk(mtx); e.setMic(S.micDistance); }
         }
         if (ImGui::CollapsingHeader("Layout / geometry (rebuilds on release)", ImGuiTreeNodeFlags_DefaultOpen)) {
             const char* names[] = {"Single", "Twin 270", "Twin 360", "V-twin 90", "Triple 240", "Inline-4", "Custom"};
@@ -490,7 +500,8 @@ int main() {
             }
             SD("Rod [mm]", &cy.rod, 0.06, 0.20, "%.1f", true, 1e3);
             SD("Compression ratio", &cy.cr, 6, 16, "%.1f", true); SD("Flywheel inertia [kg m2]", &S.inertia, 0.01, 0.5, "%.3f", true);
-            ImGui::Text("Displacement %.1f cc", e.displacement() * 1e6);
+            double dispNow; { std::lock_guard<std::mutex> lk(mtx); dispNow = e.displacement(); }
+            ImGui::Text("Displacement %.1f cc", dispNow * 1e6);
             SD("Plenum [L]", &S.plenumL, 0.2, 20, "%.1f", true); SD("Throttle body dia [mm]", &S.thrDia, 0.02, 0.09, "%.0f", true, 1e3);
             SD("Intake runner length [mm] (0=off)", &S.runnerL, 0.0, 0.6, "%.0f", true, 1e3); SD("Runner dia [mm] (0=auto)", &S.runnerDia, 0.0, 0.08, "%.0f", true, 1e3); SD("Port volume [cc]", &S.portCc, 20, 1500, "%.0f", true);
         }
@@ -577,10 +588,15 @@ int main() {
         }
         ImGui::EndChild(); ImGui::SameLine();
         // live parameter copy (valves/heat) into the running engine
-        { CylinderParams& d = e.cp; d.nInt = cy.nInt; d.nEx = cy.nEx; d.intOpen = cy.intOpen; d.intDur = cy.intDur; d.intLift = cy.intLift; d.intDia = cy.intDia;
-          d.exOpen = cy.exOpen; d.exDur = cy.exDur; d.exLift = cy.exLift; d.exDia = cy.exDia; d.cd = cy.cd; d.hScale = cy.hScale;
-          d.springValveMode = cy.springValveMode; d.valveMass = cy.valveMass; d.valveSpringRate = cy.valveSpringRate;
-          d.valvePreload = cy.valvePreload; d.valveDamping = cy.valveDamping; d.valveSeatRestitution = cy.valveSeatRestitution; }
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            e.ctl = c;
+            CylinderParams& d = e.cp;
+            d.nInt = cy.nInt; d.nEx = cy.nEx; d.intOpen = cy.intOpen; d.intDur = cy.intDur; d.intLift = cy.intLift; d.intDia = cy.intDia;
+            d.exOpen = cy.exOpen; d.exDur = cy.exDur; d.exLift = cy.exLift; d.exDia = cy.exDia; d.cd = cy.cd; d.hScale = cy.hScale;
+            d.springValveMode = cy.springValveMode; d.valveMass = cy.valveMass; d.valveSpringRate = cy.valveSpringRate;
+            d.valvePreload = cy.valvePreload; d.valveDamping = cy.valveDamping; d.valveSeatRestitution = cy.valveSeatRestitution;
+        }
         ImGui::BeginChild("monitor", {0, 0}, ImGuiChildFlags_Borders);
         const double dynoNow = ImGui::GetTime();
 
@@ -630,6 +646,8 @@ int main() {
         if (ImGui::Button("Clear dyno curve")) { std::fill(dynoValid.begin(), dynoValid.end(), 0); }
         ImGui::SameLine();
         ImGui::TextDisabled("Set throttle before the run; dyno sweep keeps it unchanged.");
+        // The sweep buttons and ramp edit the GUI copy; publish its hold target.
+        { std::lock_guard<std::mutex> lk(mtx); e.ctl.holdRpm = c.holdRpm; }
 
         // Read only the engine's existing brake-torque and power outputs. Samples are
         // indexed by measured RPM, not by the requested hold target.
@@ -647,23 +665,50 @@ int main() {
         }
         const ImVec2 dynoAvail = ImGui::GetContentRegionAvail();
         dynoPlot(dynoRpm, dynoTorque, dynoPower, dynoValid, ImVec2(std::max(240.0f, dynoAvail.x - 8.0f), 300.0f), dynoPowerUnit);
-        const Cylinder& cl = e.cylinder(0); const double mic = e.micPk;
+        Cylinder cl;
+        double rpmNow, crankNow, peakNow, torqueNow, powerNow, mapNow, exhTempNow, exhFlowNow, mic, outputPeak;
+        long popCount;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            cl = e.cylinder(0);
+            rpmNow = e.rpm(); crankNow = e.crankDeg(); peakNow = e.pkLast;
+            torqueNow = e.brakeNm(); powerNow = e.powerKW(); mapNow = e.pMan();
+            exhTempNow = e.exhaustT(); exhFlowNow = e.exhaustFlow();
+            mic = e.micPk; outputPeak = e.outPk; popCount = e.pops;
+        }
         ImGui::Text("RPM %.0f | crank %.0f deg | cyl p %.1f bar | T %.0f K | peak p (last cycle) %.1f bar | torque %.1f Nm | power %.1f kW | MAP %.0f kPa | exh T %.0f K",
-                    e.rpm(), e.crankDeg(), cl.p / 1e5, cl.T, e.pkLast / 1e5, e.brakeNm(), e.powerKW(), e.pMan() / 1e3, e.exhaustT());
+                    rpmNow, crankNow, cl.p / 1e5, cl.T, peakNow / 1e5, torqueNow, powerNow, mapNow / 1e3, exhTempNow);
         ImGui::Text("Charge %.1f mg (fuel %.2f mg, burnt %.2f mg) | exhaust flow %.1f g/s | firing %.1f Hz | pops %ld",
-                    cl.m * 1e6, cl.mf * 1e6, cl.mb * 1e6, e.exhaustFlow() * 1e3, e.rpm() / 60.0 * (double)S.offsets.size() / 2.0, e.pops);
-        ImGui::Text("Mic peak %.0f Pa (%.0f dB SPL) | output peak %.2f%s", mic, 20 * std::log10(mic / 2e-5 + 1e-9), e.outPk, e.outPk > 1 ? " (LIMITING - lower volume)" : "");
+                    cl.m * 1e6, cl.mf * 1e6, cl.mb * 1e6, exhFlowNow * 1e3, rpmNow / 60.0 * (double)S.offsets.size() / 2.0, popCount);
+        ImGui::Text("Mic peak %.0f Pa (%.0f dB SPL) | output peak %.2f%s", mic, 20 * std::log10(mic / 2e-5 + 1e-9), outputPeak, outputPeak > 1 ? " (LIMITING - lower volume)" : "");
         const float load = cpuLoad.load(); ImGui::TextColored(load > 0.85f ? ImVec4(1, 0.3f, 0.3f, 1) : ImVec4(0.4f, 1, 0.4f, 1), "Audio CPU load %.0f%% | underruns %u%s",
                     load * 100, underruns.load(), load > 0.85f ? "  (raise grid cell / lower oversampling)" : "");
         // gather telemetry
-        const unsigned w = e.tWr.load(std::memory_order_acquire), wa = e.tWa.load(std::memory_order_acquire); const int NF = 16384;
-        std::fill(by.begin(), by.end(), 0.f); std::vector<float> pvx, pvy; pvx.reserve(NF / 4); pvy.reserve(NF / 4);
-        for (int i = 0; i < NF; ++i) { const unsigned k = (w - NF + i) & (Engine::kF - 1); by[std::min(719, (int)e.tTh[k])] = e.tP[k]; if (i % 4 == 0) { pvx.push_back(e.tV[k]); pvy.push_back(e.tP[k]); } }
+        const int NF = 16384, NM = 2064;
+        pvx.clear(); pvy.clear();
+        mx.resize(NM); my.resize(NM);
+        {
+            // Copy telemetry while the worker is paused at its chunk boundary.
+            // This prevents ring-buffer wraparound from racing the GUI reader.
+            std::lock_guard<std::mutex> lk(mtx);
+            const unsigned w = e.tWr.load(std::memory_order_acquire);
+            const unsigned wa = e.tWa.load(std::memory_order_acquire);
+            std::fill(by.begin(), by.end(), 0.f);
+            for (int i = 0; i < NF; ++i) {
+                const unsigned k = (w - NF + (unsigned)i) & (Engine::kF - 1);
+                by[std::min(719, (int)e.tTh[k])] = e.tP[k];
+                if (i % 4 == 0) { pvx.push_back(e.tV[k]); pvy.push_back(e.tP[k]); }
+            }
+            for (int i = 0; i < NM; ++i) {
+                mx[i] = (float)(i * 1000.0 / FS);
+                my[i] = e.tMic[(wa - (unsigned)NM + (unsigned)i) & (Engine::kA - 1)];
+            }
+            for (int i = 0; i < 4096; ++i)
+                fa[i] = (double)e.tMic[(wa - 4096u + (unsigned)i) & (Engine::kA - 1)] *
+                        (0.5 - 0.5 * std::cos(2 * kPi * i / 4095));
+            e.exhProfile(px, pp, pd);
+        }
         for (int i = 0; i < 720; ++i) bx[i] = (float)i;
-        e.exhProfile(px, pp, pd);
-        const int NM = 2064; mx.resize(NM); my.resize(NM);
-        for (int i = 0; i < NM; ++i) { mx[i] = (float)(i * 1000.0 / FS); my[i] = e.tMic[(wa - NM + i) & (Engine::kA - 1)]; }
-        for (int i = 0; i < 4096; ++i) fa[i] = (double)e.tMic[(wa - 4096 + i) & (Engine::kA - 1)] * (0.5 - 0.5 * std::cos(2 * M_PI * i / 4095));
         fft(fa); const int NS = (int)(4000.0 / FS * 4096); sx.resize(NS); sy.resize(NS);
         for (int i = 1; i < NS; ++i) { sx[i] = (float)(i * (double)FS / 4096); sy[i] = (float)(20 * std::log10(std::abs(fa[i]) * 4.0 / 4096 + 1e-9)); } sx[0] = 0; sy[0] = sy[1];
         const ImVec2 av = ImGui::GetContentRegionAvail(); const ImVec2 sz((av.x - 12) / 2, std::max(90.f, (av.y - 3 * 22) / 3));

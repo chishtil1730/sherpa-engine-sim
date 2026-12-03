@@ -15,11 +15,23 @@ struct CylinderParams {
     double valveDamping = 35.0, valveSeatRestitution = 0.12;
 };
 
-inline double camLift(double ph, double open, double dur, double lmax) {
+struct CamKinematics { double lift = 0.0, velocity = 0.0, acceleration = 0.0; };
+
+inline CamKinematics camKinematics(double ph, double open, double dur,
+                                   double lmax, double crankRateDegPerSec) {
     const double phase = std::fmod(ph - open + 1440.0, 720.0);
-    if (phase >= dur) return 0.0;
-    const double sn = std::sin(kPi * phase / dur);
-    return lmax * sn * sn;
+    if (phase >= dur || dur <= 0.0) return {};
+    const double q = kPi * phase / dur;
+    return {
+        lmax * std::sin(q) * std::sin(q),
+        lmax * (kPi / dur) * std::sin(2.0 * q) * crankRateDegPerSec,
+        lmax * 2.0 * kPi * kPi / (dur * dur) * std::cos(2.0 * q) *
+            crankRateDegPerSec * crankRateDegPerSec
+    };
+}
+
+inline double camLift(double ph, double open, double dur, double lmax) {
+    return camKinematics(ph, open, dur, lmax, 0.0).lift;
 }
 
 // Original ideal cam-following model, retained for kinematic setups.
@@ -38,17 +50,19 @@ struct ValveState {
 
 // The cam is a unilateral constraint: it can push the valve open, but cannot
 // pull it closed. The valve spring closes it; the seat permits damped rebound.
-inline double advanceSpringValve(ValveState& v, double cam, double dt,
+inline double advanceSpringValve(ValveState& v, const CamKinematics& camState, double dt,
                                  double mass, double springRate, double preload,
                                  double damping, double restitution) {
+    const double cam = camState.lift;
     if (!v.initialized) {
-        v.lift = cam; v.previousCamLift = cam; v.velocity = 0.0;
+        v.lift = cam; v.previousCamLift = cam; v.velocity = camState.velocity;
+        v.previousCamVelocity = camState.velocity;
         v.initialized = true;
         return v.lift;
     }
     const double step = std::max(dt, 1e-12);
-    const double camVelocity = (cam - v.previousCamLift) / step;
-    const double camAcceleration = (camVelocity - v.previousCamVelocity) / step;
+    const double camVelocity = camState.velocity;
+    const double camAcceleration = camState.acceleration;
     v.previousCamLift = cam;
     v.previousCamVelocity = camVelocity;
     const double m = std::max(mass, 1e-4);

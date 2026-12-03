@@ -42,9 +42,9 @@ int main(int argc, char** argv) {
     const int Nf = 1 << 16; std::vector<double> P(Nf / 2, 0.0);
     for (size_t s0 = 0; s0 + Nf <= x.size(); s0 += Nf / 2) {
         std::vector<std::complex<double>> a(Nf);
-        for (int i = 0; i < Nf; ++i) a[i] = x[s0 + i] * (0.5 - 0.5 * std::cos(2 * M_PI * i / (Nf - 1)));
+        for (int i = 0; i < Nf; ++i) a[i] = x[s0 + i] * (0.5 - 0.5 * std::cos(2 * kPi * i / (Nf - 1)));
         for (size_t i = 1, j = 0; i < (size_t)Nf; ++i) { size_t bit = Nf >> 1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit; if (i < j) std::swap(a[i], a[j]); }
-        for (size_t len = 2; len <= (size_t)Nf; len <<= 1) { auto wl = std::polar(1.0, -2 * M_PI / len);
+        for (size_t len = 2; len <= (size_t)Nf; len <<= 1) { auto wl = std::polar(1.0, -2 * kPi / len);
             for (size_t i = 0; i < (size_t)Nf; i += len) { std::complex<double> w(1); for (size_t k = 0; k < len / 2; ++k, w *= wl) { auto u = a[i + k], v = a[i + k + len / 2] * w; a[i + k] = u + v; a[i + k + len / 2] = u - v; } } }
         for (int k = 0; k < Nf / 2; ++k) P[k] += std::norm(a[k]);
     }
