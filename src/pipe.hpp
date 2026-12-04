@@ -3,6 +3,12 @@
 #include <vector>
 #include <utility>
 #include "gas.hpp"
+#ifdef SHERPA_HAS_CUDA
+#include "cuda_pipe_backend.hpp"
+#ifndef SHERPA_CUDA_MIN_CELLS
+#define SHERPA_CUDA_MIN_CELLS 4096
+#endif
+#endif
 namespace phys {
 using Profile = std::vector<std::pair<double, double>>;   // (x [m], diameter [m])
 class Pipe {
@@ -124,6 +130,25 @@ public:
         }
     }
     void sources(double dt) {   // wall heat transfer + acoustic packing damping (operator split)
+#ifdef SHERPA_HAS_CUDA
+        // Tiny grids are far faster on the CPU: a GPU round trip per call would stall the
+        // audio/UI threads (the cause of the black screen). Offload only large pipes.
+        if (N >= SHERPA_CUDA_MIN_CELLS) {
+        // This optional path parallelises the independent per-cell source terms.
+        // Keep the authoritative Pipe state on the host; on any CUDA runtime error,
+        // transparently execute the original CPU implementation below.
+        std::vector<double> rho(N), momentum(N), energy(N);
+        for (int k = 0; k < N; ++k) {
+            const Cons& c = U[k + 2];
+            rho[k] = c.r; momentum[k] = c.m; energy[k] = c.e;
+        }
+        if (cudaApplyPipeSources(N, dt, g, R, hw, Tw, Ac.data(), sigma.data(),
+                                 rho.data(), momentum.data(), energy.data())) {
+            for (int k = 0; k < N; ++k) U[k + 2] = {rho[k], momentum[k], energy[k]};
+            return;
+        }
+        }
+#endif
         for (int k = 0; k < N; ++k) {
             Cons& c = U[k + 2];
             if (hw > 0) { const Prim w = toPrim(c); c.e += dt * hw * 4.0 / std::sqrt(4.0 * Ac[k] / kPi) * (Tw - w.p / (w.r * R)); }
