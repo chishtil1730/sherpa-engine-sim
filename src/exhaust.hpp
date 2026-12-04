@@ -18,6 +18,8 @@ public:
     }
     Exhaust(const Exhaust&) = delete;
     Exhaust& operator=(const Exhaust&) = delete;
+    bool healthy() const { for (const Pipe* p : ptrs) if (!p->healthy()) return false; return std::isfinite(mEnd) && std::isfinite(uEnd); }
+    void reset() { for (Pipe* p : ptrs) p->reset(); mEnd = uEnd = 0; }
     double maxSpeed() const { double s = col.smax; for (const auto& p : pri) s = std::max(s, p.smax); return s; }
     double dxMin() const { double d = col.dx; for (const auto& p : pri) d = std::min(d, p.dx); return d; }
     void setLoss(double hw, double Tw, double friction, double packing) {

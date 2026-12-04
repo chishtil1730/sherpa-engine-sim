@@ -116,11 +116,13 @@ public:
 
     void render(float* out, int nOut) {
         for (auto& c : cyl) c.P = cp;
+        if (!ex.healthy() || !std::isfinite(pman) || !std::isfinite(omega)) recover();
         ex.setLoss(ctl.hw, 400.0, ctl.friction, ctl.packing);
         for (int i = 0; i < nOut; ++i) {
             ecu(1.0 / fs);
             for (int k = 0; k < S.os; ++k) { hist[hw] = fine(); hw = (hw + 1) % taps; }
             double y = 0; for (int t = 0; t < taps; ++t) y += h[t] * hist[(hw - 1 - t + 2 * taps) % taps];
+            if (!std::isfinite(y) || std::fabs(y) > 1e5) { recover(); y = 0.0; }
             { const unsigned a = tWa.load(std::memory_order_relaxed); tMic[a & (kA - 1)] = (float)y; tWa.store(a + 1, std::memory_order_release); }
             micPk = std::max(std::fabs(y), micPk * 0.9999); outPk = std::max(ctl.gain * std::fabs(y), outPk * 0.9999);
             delayBuf[wr] = y;
@@ -131,6 +133,16 @@ public:
         }
     }
 private:
+    // Numerical watchdog: after a blow-up (NaN/inf, runaway pressure) a recursive filter or pipe cell can stay
+    // poisoned forever (silent / noisy output until a manual rebuild). Reset only the affected acoustic state.
+    void recover() {
+        ex.reset(); radLp = radL2 = radL3 = jetLp = uS = mPrev = mThrPrev = tickImp = exFuel = 0.0; rb[0].y1 = rb[0].y2 = rb[1].y1 = rb[1].y2 = rt.y1 = rt.y2 = 0.0;
+        std::fill(hist.begin(), hist.end(), 0.0); std::fill(delayBuf.begin(), delayBuf.end(), 0.0);
+        if (!std::isfinite(pman)) pman = kPamb;
+        if (!std::isfinite(omega) || omega < 0) omega = 0.0;
+        for (auto& c : cyl) if (!std::isfinite(c.p) || !std::isfinite(c.T) || !std::isfinite(c.m) || c.m <= 0) c = Cylinder(cp);
+        for (int i = 0; i < n; ++i) { mdot[i] = 0.0; Tc[i] = 500.0; if (!std::isfinite(mRun[i])) mRun[i] = 0.0; if (!std::isfinite(pPort[i])) pPort[i] = kPamb; }
+    }
     struct CS {
         bool burning = false, mis = false, exO = false, inO = false;
         double ang = 0, mfTot = 0, xPrev = 0, mul = 1;
@@ -239,7 +251,7 @@ private:
             const bool ein = Ain > 0, eex = Aex > 0;
             if (s.inO && !ein) tickImp += 0.4 * omega / 600.0;
             if (s.exO && !eex) tickImp += 0.4 * omega / 600.0;   // seating impacts
-            if (!s.exO && eex && s.mis) exFuel += c.mf;
+            if (!s.exO && eex && s.mis) exFuel = std::min(exFuel + c.mf, 2e-4);
             s.inO = ein; s.exO = eex;
             Pipe& pp = ex.pri[i];
             const double gc = c.gamma(), Rc = c.R(), lim = 0.3 * c.m / dt;
@@ -354,7 +366,7 @@ private:
         omega = std::max(0.0, omega + dt * (combustionTorque - Tf - brake + Ts + clutchTorque) / J);
         exT += 2e-4 * (ex.pri[0].T0() - exT);
         // exhaust (sub-stepped to the CFL limit)
-        const int ns = std::max(1, (int)std::ceil(dt * ex.maxSpeed() / (0.8 * ex.dxMin())));
+        const int ns = std::clamp((int)std::ceil(dt * ex.maxSpeed() / (0.8 * ex.dxMin())), 1, 4);   // capped: a runaway wave speed must not stall the audio thread
         double mA = 0; for (int s2 = 0; s2 < ns; ++s2) { ex.step(dt / ns, mdot, Tc); mA += ex.mEnd; }
         mA /= ns; mEndOut = mA;
         double pops_p = 0;

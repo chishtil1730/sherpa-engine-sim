@@ -25,7 +25,7 @@
 #include "engine.hpp"
 using namespace phys;
 
-static constexpr int FS = 48000, kRing = 16384, kChunk = 256, kTarget = 2048;
+static constexpr int FS = 48000, kRing = 16384, kChunk = 128, kTarget = 2048;
 static std::vector<float> ring(kRing); static std::atomic<unsigned> rw{0}, rr{0}, underruns{0};
 static std::unique_ptr<Engine> eng; static std::mutex mtx; static std::atomic<bool> running{true}; static std::atomic<float> cpuLoad{0};
 
@@ -36,7 +36,7 @@ static void worker() {
         if (w - rr.load(std::memory_order_acquire) >= (unsigned)kTarget) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); continue; }
         const auto t0 = std::chrono::steady_clock::now();
         { std::lock_guard<std::mutex> lk(mtx); eng->render(b.data(), kChunk); }
-        for (int i = 0; i < kChunk; ++i) ring[(w + i) & (kRing - 1)] = b[i];
+        for (int i = 0; i < kChunk; ++i) ring[(w + i) & (kRing - 1)] = std::isfinite(b[i]) ? b[i] : 0.0f;
         rw.store(w + kChunk, std::memory_order_release);
         const float load = (float)(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / ((double)kChunk / FS));
         cpuLoad.store(cpuLoad.load() * 0.95f + 0.05f * load);

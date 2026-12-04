@@ -236,7 +236,17 @@ endif()
 # Debug: retain MSVC /Od and /RTC1.
 # Release: enable optimization.
 
+option(SHERPA_USE_AVX2 "Use AVX2 SIMD exhaust solver (needs a 2013+ CPU)" ON)
+
 foreach(target sherpa_v2 physrender)
+
+    if(SHERPA_USE_AVX2)
+        if(MSVC)
+            target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/arch:AVX2>)
+        else()
+            target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-mavx2 -mfma>)
+        endif()
+    endif()
 
     if(MSVC)
 
