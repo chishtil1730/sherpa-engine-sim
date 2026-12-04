@@ -7,6 +7,7 @@
 #include <string>
 #include "engine.hpp"
 #include "wav.hpp"
+using phys::kPi;
 int main(int argc, char** argv) {
     double hold = 4000, thr = 0.5, secs = 3; std::string out = "engine.wav", lay = "twin270"; int q = 1; double g[6] = {1, 1, 1, 1, 1, 1};
     for (int i = 1; i + 1 < argc; i += 2) {
@@ -21,7 +22,7 @@ int main(int argc, char** argv) {
     else if (lay == "triple") S.offsets = {0, 240, 480};
     S.os = q == 2 ? 4 : 2; S.cell = q == 0 ? 0.025 : q == 1 ? 0.02 : 0.01;
     const int fs = 48000;
-    phys::Engine e(fs, S);
+    phys::Engine e(fs, S); e.outputStageOn = false;   // offline metrics use the raw mic signal
     e.ctl.exhGain = g[0]; e.ctl.jetGain = g[1]; e.ctl.blockGain = g[2]; e.ctl.intakeGain = g[3]; e.ctl.tickGain = g[4]; e.ctl.popGain = g[5];
     e.ctl.starter = true; e.ctl.throttle = 0.3;
     std::vector<float> b(480);

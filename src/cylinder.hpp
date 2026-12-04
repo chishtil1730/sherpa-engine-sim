@@ -93,7 +93,8 @@ inline double advanceSpringValve(ValveState& v, const CamKinematics& camState, d
 class Cylinder {
 public:
     CylinderParams P;
-    double Ap, Vc, m, mf = 0, mb = 0, T = kTamb, V, p = kPamb, pPeak = 0, sp = 2.0;   // sp: mean piston speed [m/s], set by engine
+    double Ap, Vc, m, mf = 0, mb = 0, T = kTamb, V, p = kPamb, pPeak = 0, sp = 2.0, hSlow = 0;
+    unsigned hTick = 0;   // sp: mean piston speed [m/s], set by engine
 
     explicit Cylinder(const CylinderParams& prm = {}) : P(prm) {
         Ap = 0.25 * kPi * P.bore * P.bore;
@@ -127,7 +128,9 @@ public:
         if (mOut >= 0) out(mOut);
         else { dm -= mOut; dmb -= mOut; dH -= mOut * hBack; }
         const double Aw = 2 * Ap + kPi * P.bore * V / Ap;
-        const double h = P.hScale * 3.26 * std::pow(P.bore, -0.2) * std::pow(p / 1e3, 0.8) * std::pow(T, -0.55) * std::pow(std::max(2.28 * sp, 1.0), 0.8);   // Woschni
+        // Woschni: the bore and piston-speed factors vary slowly, so refresh them every 32 steps; p and T terms share one exp.
+        if ((hTick++ & 31) == 0) hSlow = 3.26 * std::pow(P.bore, -0.2) * std::pow(std::max(2.28 * sp, 1.0), 0.8);
+        const double h = P.hScale * hSlow * std::exp(0.8 * std::log(p * 1e-3) - 0.55 * std::log(T));
         const double Qw = h * Aw * (T - P.Twall) * dt;
         const double dV = Vnew - V;
         // m cv dT = Q - p dV + sum(mdot h) - cv T dm

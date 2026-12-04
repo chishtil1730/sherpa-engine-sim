@@ -4,6 +4,9 @@
 #include <atomic>
 #include <cstdint>
 #include <vector>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #include "cylinder.hpp"
 #include "exhaust.hpp"
 namespace phys {
@@ -76,7 +79,8 @@ public:
         st.assign(n, CS()); mdot.assign(n, 0.0); mRun.assign(n, 0.0); pPort.assign(n, kPamb); Tc.assign(n, 500.0);
         tV.assign(kF, 0); tP.assign(kF, 1); tTh.assign(kF, 0); tMic.assign(kA, 0);
         theta = 360.0; omega = 20.0; J = S.inertia; Vp = S.plenumL * 1e-3; micR = std::clamp(S.micDistance, 0.1, 20.0); delay = micR / 343.0 * fs;
-        taps = 48 * S.os + 1; h.resize(taps); hist.assign(taps, 0.0); double sum = 0; const double fc = 0.45 / S.os;
+        taps = 96 * S.os + 1;   // long Blackman FIR: stop-band starts below the output Nyquist, so no aliasing
+         h.resize(taps); hist.assign(2 * taps, 0.0); double sum = 0; const double fc = 0.45 / S.os;
         for (int t = 0; t < taps; ++t) { const double x = t - 0.5 * (taps - 1), a = 2 * kPi * t / (taps - 1);
             h[t] = (x == 0 ? 2 * fc : std::sin(2 * kPi * fc * x) / (kPi * x)) * (0.42 - 0.5 * std::cos(a) + 0.08 * std::cos(2 * a)); sum += h[t]; }
         for (double& v : h) v /= sum;
@@ -86,6 +90,7 @@ public:
     // telemetry for a UI: cylinder 0 (fine rate) and mic (audio rate, Pa pre-gain), lock-free rings
     static constexpr unsigned kF = 32768, kA = 8192;
     std::vector<float> tV, tP, tTh, tMic; std::atomic<unsigned> tWr{0}, tWa{0};
+    bool outputStageOn = true;   // DC blocker + smooth peak limiter (offline metrics tools switch it off)
     double micPk = 0, outPk = 0, pkLast = 0;
     void setMic(double r) { micR = std::clamp(r, 0.1, 20.0); delay = micR / 343.0 * fs; }
     double crankDeg() const { return std::fmod(theta - S.offsets[0] + 1440.0, 720.0); }
@@ -120,24 +125,47 @@ public:
         ex.setLoss(ctl.hw, 400.0, ctl.friction, ctl.packing);
         for (int i = 0; i < nOut; ++i) {
             ecu(1.0 / fs);
-            for (int k = 0; k < S.os; ++k) { hist[hw] = fine(); hw = (hw + 1) % taps; }
-            double y = 0; for (int t = 0; t < taps; ++t) y += h[t] * hist[(hw - 1 - t + 2 * taps) % taps];
+            for (int k = 0; k < S.os; ++k) { const double f = fine(); hist[hw] = f; hist[hw + taps] = f; if (++hw == (size_t)taps) hw = 0; }
+            double y = firDot(&hist[hw]);   // window oldest->newest is contiguous (doubled ring); h is symmetric
             if (!std::isfinite(y) || std::fabs(y) > 1e5) { recover(); y = 0.0; }
             { const unsigned a = tWa.load(std::memory_order_relaxed); tMic[a & (kA - 1)] = (float)y; tWa.store(a + 1, std::memory_order_release); }
             micPk = std::max(std::fabs(y), micPk * 0.9999); outPk = std::max(ctl.gain * std::fabs(y), outPk * 0.9999);
             delayBuf[wr] = y;
             double rp = (double)wr - delay; while (rp < 0) rp += (double)delayBuf.size();
             const size_t i0 = (size_t)rp, i1 = (i0 + 1) % delayBuf.size(); const double f = rp - (double)i0;
-            out[i] = (float)(ctl.gain * ((1 - f) * delayBuf[i0] + f * delayBuf[i1]));
+            out[i] = (float)outputStage(ctl.gain * ((1 - f) * delayBuf[i0] + f * delayBuf[i1]));
             wr = (wr + 1) % delayBuf.size();
         }
     }
 private:
+    double dcX = 0, dcY = 0, limG = 1.0;
+    double firDot(const double* w) const {
+        const double* hh = h.data(); int k = 0; double s = 0;
+#if defined(__AVX2__)
+        __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();
+        for (; k + 8 <= taps; k += 8) {
+            a0 = _mm256_add_pd(a0, _mm256_mul_pd(_mm256_loadu_pd(hh + k), _mm256_loadu_pd(w + k)));
+            a1 = _mm256_add_pd(a1, _mm256_mul_pd(_mm256_loadu_pd(hh + k + 4), _mm256_loadu_pd(w + k + 4)));
+        }
+        alignas(32) double t[4]; _mm256_store_pd(t, _mm256_add_pd(a0, a1)); s = t[0] + t[1] + t[2] + t[3];
+#endif
+        for (; k < taps; ++k) s += hh[k] * w[k];
+        return s;
+    }
+    // 20 Hz DC/sub-sonic blocker, then a fast-attack / slow-release peak limiter so loud transients are compressed
+    // smoothly instead of being hard-clipped by the final tanh (the main source of harshness at high rpm).
+    double outputStage(double v) {
+        if (!outputStageOn) return v;
+        const double d = v - dcX + 0.9974 * dcY; dcX = v; dcY = d; v = d;
+        const double a = std::fabs(v), need = a > 0.9 ? 0.9 / a : 1.0;
+        limG += need < limG ? 0.2 * (need - limG) : 2.5e-4 * (1.0 - limG);
+        return v * limG;
+    }
     // Numerical watchdog: after a blow-up (NaN/inf, runaway pressure) a recursive filter or pipe cell can stay
     // poisoned forever (silent / noisy output until a manual rebuild). Reset only the affected acoustic state.
     void recover() {
         ex.reset(); radLp = radL2 = radL3 = jetLp = uS = mPrev = mThrPrev = tickImp = exFuel = 0.0; rb[0].y1 = rb[0].y2 = rb[1].y1 = rb[1].y2 = rt.y1 = rt.y2 = 0.0;
-        std::fill(hist.begin(), hist.end(), 0.0); std::fill(delayBuf.begin(), delayBuf.end(), 0.0);
+        std::fill(hist.begin(), hist.end(), 0.0); dcX = dcY = 0.0; limG = 1.0; std::fill(delayBuf.begin(), delayBuf.end(), 0.0);
         if (!std::isfinite(pman)) pman = kPamb;
         if (!std::isfinite(omega) || omega < 0) omega = 0.0;
         for (auto& c : cyl) if (!std::isfinite(c.p) || !std::isfinite(c.T) || !std::isfinite(c.m) || c.m <= 0) c = Cylinder(cp);

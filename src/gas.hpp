@@ -14,9 +14,11 @@ namespace phys {
 
     // Mass flow (kg/s) from upstream (p0,T0) to downstream p1 through effective area A. Requires p0>=p1.
     inline double orifice(double A, double p0, double T0, double p1, double g, double R) {
-        const double crit = std::pow(2.0 / (g + 1.0), g / (g - 1.0));
-        const double pr = std::max(p1 / p0, crit);  // choked below critical ratio
-        const double psi = std::sqrt(2.0 * g / (g - 1.0) * (std::pow(pr, 2.0 / g) - std::pow(pr, (g + 1.0) / g)));
+        static thread_local double gMemo = 0.0, critMemo = 0.0;   // critical pressure ratio depends only on gamma
+        if (g != gMemo) { gMemo = g; critMemo = std::pow(2.0 / (g + 1.0), g / (g - 1.0)); }
+        const double pr = std::max(p1 / p0, critMemo);  // choked below critical ratio
+        const double a = std::pow(pr, 1.0 / g);          // pr^(2/g) = a*a, pr^((g+1)/g) = pr*a
+        const double psi = std::sqrt(2.0 * g / (g - 1.0) * (a * a - pr * a));
         const double reg = std::min(1.0, (1.0 - p1 / p0) / 0.05);   // linearise near dp=0: sqrt slope chatters the explicit coupling
         return A * p0 / std::sqrt(R * T0) * psi * reg;
     }
