@@ -30,6 +30,7 @@ bool ok(cudaError_t e) { return e == cudaSuccess; }
 
 namespace {
 // Persistent device buffers (grown on demand): no cudaMalloc/cudaFree per call.
+//Getting device info and acting accordingly
 struct Dev {
     double* p[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
     std::size_t cap = 0;
